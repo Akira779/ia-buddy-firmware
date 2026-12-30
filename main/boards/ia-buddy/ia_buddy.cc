@@ -11,6 +11,7 @@
 #include "mcp_server.h"
 #include "settings.h"
 #include "wifi_board.h"
+#include "wifi_manager.h"
 
 #include <cJSON.h>
 #include <driver/spi_common.h>
@@ -18,7 +19,6 @@
 #include <esp_lcd_panel_ops.h>
 #include <esp_lcd_panel_vendor.h>
 #include <esp_log.h>
-#include <esp_netif.h>
 #include <esp_timer.h>
 
 #include <atomic>
@@ -202,15 +202,23 @@ private:
 
     void ShowWebAddress() {
         TouchInput();
-        esp_netif_ip_info_t ip;
-        esp_netif_t* netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
-        if (netif != nullptr && esp_netif_get_ip_info(netif, &ip) == ESP_OK && ip.ip.addr != 0) {
-            char buf[64];
-            snprintf(buf, sizeof(buf), "Configuración: " IPSTR, IP2STR(&ip.ip));
-            display_->ShowNotification(buf, 10000);
+        std::string ip = WifiIp();
+        if (!ip.empty()) {
+            std::string text = "Configuración: " + ip;
+            display_->ShowNotification(text.c_str(), 10000);
         } else {
             display_->ShowNotification("Sin WiFi", 3000);
         }
+    }
+
+    // Dirección IP en el WiFi de la casa, o vacío si todavía no hay conexión. No hay que preguntarle
+    // directo a la red (esp_netif) antes de que arranque el WiFi: eso cuelga y reinicia la placa.
+    static std::string WifiIp() {
+        auto& wifi = WifiManager::GetInstance();
+        if (!wifi.IsInitialized() || !wifi.IsConnected()) {
+            return "";
+        }
+        return wifi.GetIpAddress();
     }
 
     // ---------- reloj de un segundo: hora, alarmas, vuelta a la carita, red ----------
@@ -228,9 +236,7 @@ private:
             display_->ShowPage(kPageFace);
         }
         if (!network_ready_) {
-            esp_netif_ip_info_t ip;
-            esp_netif_t* netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
-            if (netif != nullptr && esp_netif_get_ip_info(netif, &ip) == ESP_OK && ip.ip.addr != 0) {
+            if (!WifiIp().empty()) {
                 network_ready_ = true;
                 Application::GetInstance().Schedule([this]() { OnNetworkReady(); });
             }
