@@ -1,0 +1,42 @@
+name: Compilar IA Buddy
+
+# Compila solo el firmware de IA Buddy y deja los archivos para descargar
+# (pestaña Actions -> la última ejecución -> Artifacts).
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - ia-buddy
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:release-v6.1
+    steps:
+      - name: Bajar el código
+        uses: actions/checkout@v7
+
+      - name: Compilar
+        shell: bash
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          python scripts/build.py ia-buddy --name ia-buddy --language es-ES
+
+      - name: Juntar los archivos para cargar
+        shell: bash
+        run: |
+          mkdir -p ia-buddy-firmware
+          cp build/bootloader/bootloader.bin ia-buddy-firmware/1_bootloader_0x0.bin
+          cp build/partition_table/partition-table.bin ia-buddy-firmware/2_particiones_0x8000.bin
+          cp build/ota_data_initial.bin ia-buddy-firmware/3_ota_data_0xd000.bin
+          cp build/xiaozhi.bin ia-buddy-firmware/4_firmware_0x20000.bin
+
+      - name: Subir los archivos
+        uses: actions/upload-artifact@v7
+        with:
+          name: ia-buddy-firmware
+          path: ia-buddy-firmware/

@@ -1,0 +1,548 @@
+// IA Buddy (Valis): placa propia basada en xingzhi-cube-1.54tft-wifi, sin batería,
+// con perilla KY-040, pantallas de reloj, clima y alarmas, modo noche y página web.
+#include "application.h"
+#include "assets/lang_config.h"
+#include "board.h"
+#include "button.h"
+#include "codecs/no_audio_codec.h"
+#include "config.h"
+#include "knob.h"
+#include "led/led.h"
+#include "mcp_server.h"
+#include "settings.h"
+#include "wifi_board.h"
+
+#include <cJSON.h>
+#include <driver/spi_common.h>
+#include <esp_lcd_panel_io.h>
+#include <esp_lcd_panel_ops.h>
+#include <esp_lcd_panel_vendor.h>
+#include <esp_log.h>
+#include <esp_netif.h>
+#include <esp_timer.h>
+
+#include <atomic>
+#include <cstdio>
+#include <string>
+
+#include "buddy_alarms.h"
+#include "buddy_assets.h"
+#include "buddy_display.h"
+#include "buddy_weather.h"
+#include "buddy_web.h"
+
+#define TAG "IaBuddy"
+
+class IaBuddyBoard;
+
+// XiaoZhi avisa cada cambio de estado a la "luz" de la placa. La usamos para enterarnos.
+class BuddyStateHook : public Led {
+public:
+    explicit BuddyStateHook(IaBuddyBoard* board) : board_(board) {}
+    void OnStateChanged() override;
+
+private:
+    IaBuddyBoard* board_;
+};
+
+class IaBuddyBoard : public WifiBoard {
+private:
+    Button boot_button_;
+    Knob* knob_ = nullptr;
+    BuddyDisplay* display_ = nullptr;
+    BuddyStateHook state_hook_;
+    BuddyAlarms alarms_;
+    BuddyWeather weather_;
+    BuddyWeb* web_ = nullptr;
+    esp_lcd_panel_io_handle_t panel_io_ = nullptr;
+    esp_lcd_panel_handle_t panel_ = nullptr;
+    esp_timer_handle_t tick_timer_ = nullptr;
+    esp_timer_handle_t chime_timer_ = nullptr;
+
+    std::atomic<bool> night_{false};
+    std::atomic<bool> night_pending_{false};
+    std::atomic<bool> muted_{false};
+    std::atomic<bool> ringing_{false};
+    std::atomic<bool> ringing_spoke_{false};   // Valis ya habló después de que sonó la alarma
+    std::atomic<bool> night_spoke_{false};     // Valis ya se despidió después de pedir modo noche
+    int64_t last_input_us_ = 0;
+    int64_t last_knob_us_ = 0;
+    int64_t ringing_since_us_ = 0;
+    int last_clock_minute_ = -1;
+    bool network_ready_ = false;
+
+    // ---------- hora local (UTC-3 fija) ----------
+    static struct tm LocalNow() {
+        time_t local = time(nullptr) + BUDDY_UTC_OFFSET_SECONDS;
+        struct tm tm_local;
+        gmtime_r(&local, &tm_local);
+        return tm_local;
+    }
+    static bool TimeIsSet() { return time(nullptr) > 1735689600; }  // después del 1/1/2025
+
+    // ---------- inicialización ----------
+    void InitializeSpi() {
+        spi_bus_config_t buscfg = {};
+        buscfg.mosi_io_num = DISPLAY_SDA;
+        buscfg.miso_io_num = GPIO_NUM_NC;
+        buscfg.sclk_io_num = DISPLAY_SCL;
+        buscfg.quadwp_io_num = GPIO_NUM_NC;
+        buscfg.quadhd_io_num = GPIO_NUM_NC;
+        buscfg.max_transfer_sz = DISPLAY_WIDTH * DISPLAY_HEIGHT * sizeof(uint16_t);
+        ESP_ERROR_CHECK(spi_bus_initialize(SPI3_HOST, &buscfg, SPI_DMA_CH_AUTO));
+    }
+
+    void InitializeDisplay() {
+        esp_lcd_panel_io_spi_config_t io_config = {};
+        io_config.cs_gpio_num = DISPLAY_CS;
+        io_config.dc_gpio_num = DISPLAY_DC;
+        io_config.spi_mode = 3;
+        io_config.pclk_hz = 80 * 1000 * 1000;
+        io_config.trans_queue_depth = 10;
+        io_config.lcd_cmd_bits = 8;
+        io_config.lcd_param_bits = 8;
+        ESP_ERROR_CHECK(esp_lcd_new_panel_io_spi(SPI3_HOST, &io_config, &panel_io_));
+
+        esp_lcd_panel_dev_config_t panel_config = {};
+        panel_config.reset_gpio_num = DISPLAY_RES;
+        panel_config.rgb_ele_order = LCD_RGB_ELEMENT_ORDER_RGB;
+        panel_config.bits_per_pixel = 16;
+        ESP_ERROR_CHECK(esp_lcd_new_panel_st7789(panel_io_, &panel_config, &panel_));
+        ESP_ERROR_CHECK(esp_lcd_panel_reset(panel_));
+        ESP_ERROR_CHECK(esp_lcd_panel_init(panel_));
+        ESP_ERROR_CHECK(esp_lcd_panel_swap_xy(panel_, DISPLAY_SWAP_XY));
+        ESP_ERROR_CHECK(esp_lcd_panel_mirror(panel_, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y));
+        ESP_ERROR_CHECK(esp_lcd_panel_invert_color(panel_, true));
+
+        display_ = new BuddyDisplay(panel_io_, panel_, DISPLAY_WIDTH, DISPLAY_HEIGHT,
+                                    DISPLAY_OFFSET_X, DISPLAY_OFFSET_Y, DISPLAY_MIRROR_X,
+                                    DISPLAY_MIRROR_Y, DISPLAY_SWAP_XY);
+    }
+
+    void InitializeInputs() {
+        boot_button_.OnClick([this]() { OnClick(); });
+        boot_button_.OnLongPress([this]() { OnLongPress(); });
+        boot_button_.OnDoubleClick([this]() { ShowWebAddress(); });
+
+        knob_ = new Knob(KNOB_GPIO_A, KNOB_GPIO_B);
+        knob_->OnRotate([this](bool clockwise) { OnRotate(clockwise); });
+    }
+
+    void InitializeTimers() {
+        esp_timer_create_args_t tick = {};
+        tick.callback = [](void* arg) { static_cast<IaBuddyBoard*>(arg)->OnTick(); };
+        tick.arg = this;
+        tick.name = "buddy_tick";
+        ESP_ERROR_CHECK(esp_timer_create(&tick, &tick_timer_));
+        ESP_ERROR_CHECK(esp_timer_start_periodic(tick_timer_, 1000 * 1000));
+
+        esp_timer_create_args_t chime = {};
+        chime.callback = [](void* arg) { static_cast<IaBuddyBoard*>(arg)->OnChimeTimer(); };
+        chime.arg = this;
+        chime.name = "buddy_chime";
+        ESP_ERROR_CHECK(esp_timer_create(&chime, &chime_timer_));
+    }
+
+    // ---------- perilla ----------
+    void TouchInput() { last_input_us_ = esp_timer_get_time(); }
+
+    void OnClick() {
+        TouchInput();
+        auto& app = Application::GetInstance();
+        if (ringing_) {
+            app.Schedule([this]() { StopRinging(); });
+            return;
+        }
+        if (night_) {
+            app.Schedule([this]() { ExitNight(); });
+            return;
+        }
+        if (app.GetDeviceState() == kDeviceStateStarting) {
+            EnterWifiConfigMode();
+            return;
+        }
+        if (muted_) {
+            display_->ShowNotification("Micrófono silenciado");
+            return;
+        }
+        display_->ShowPage(kPageFace);
+        app.ToggleChatState();
+    }
+
+    void OnLongPress() {
+        TouchInput();
+        if (ringing_ || night_) {
+            return;
+        }
+        Application::GetInstance().Schedule([this]() { SetMuted(!muted_); });
+    }
+
+    void OnRotate(bool clockwise) {
+        int64_t now = esp_timer_get_time();
+        // La KY-040 a veces manda más de un paso por "clic": uno cada 150 ms como máximo
+        if (now - last_knob_us_ < 150 * 1000) {
+            return;
+        }
+        last_knob_us_ = now;
+        TouchInput();
+        if (ringing_ || night_) {
+            return;
+        }
+        if (Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
+            return;  // durante la charla queda la carita
+        }
+        int page = static_cast<int>(display_->page()) + (clockwise ? 1 : -1);
+        page = (page + kPageCount) % kPageCount;
+        display_->ShowPage(static_cast<BuddyPage>(page));
+        if (page == kPageWeather) {
+            display_->UpdateWeather(weather_.Get());
+        }
+        RefreshPages();
+    }
+
+    void ShowWebAddress() {
+        TouchInput();
+        esp_netif_ip_info_t ip;
+        esp_netif_t* netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+        if (netif != nullptr && esp_netif_get_ip_info(netif, &ip) == ESP_OK && ip.ip.addr != 0) {
+            char buf[64];
+            snprintf(buf, sizeof(buf), "Configuración: " IPSTR, IP2STR(&ip.ip));
+            display_->ShowNotification(buf, 10000);
+        } else {
+            display_->ShowNotification("Sin WiFi", 3000);
+        }
+    }
+
+    // ---------- reloj de un segundo: hora, alarmas, vuelta a la carita, red ----------
+    void OnTick() {
+        time_t now = time(nullptr);
+        if (TimeIsSet()) {
+            auto due = alarms_.TakeDue(now);
+            if (!due.empty()) {
+                Application::GetInstance().Schedule([this]() { StartRinging(); });
+            }
+        }
+        RefreshPages();
+        // Sin tocar nada por 45 s, vuelve a la carita
+        if (display_->page() != kPageFace && esp_timer_get_time() - last_input_us_ > 45LL * 1000 * 1000) {
+            display_->ShowPage(kPageFace);
+        }
+        if (!network_ready_) {
+            esp_netif_ip_info_t ip;
+            esp_netif_t* netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+            if (netif != nullptr && esp_netif_get_ip_info(netif, &ip) == ESP_OK && ip.ip.addr != 0) {
+                network_ready_ = true;
+                Application::GetInstance().Schedule([this]() { OnNetworkReady(); });
+            }
+        }
+    }
+
+    void RefreshPages() {
+        if (TimeIsSet()) {
+            auto local = LocalNow();
+            int minute = local.tm_hour * 60 + local.tm_min;
+            if (minute != last_clock_minute_ || display_->page() == kPageClock) {
+                last_clock_minute_ = minute;
+                display_->UpdateClock(local);
+            }
+        }
+        if (display_->page() == kPageAlarms) {
+            BuddyAlarm next;
+            if (alarms_.Next(next)) {
+                display_->UpdateAlarms(next.when, alarms_.Count(), time(nullptr), BUDDY_UTC_OFFSET_SECONDS);
+            } else {
+                display_->UpdateAlarms(0, 0, time(nullptr), BUDDY_UTC_OFFSET_SECONDS);
+            }
+        }
+    }
+
+    void OnNetworkReady() {
+        weather_.Start();
+        weather_.RequestUpdate();
+        if (web_ == nullptr) {
+            web_ = new BuddyWeb(MakeWebApi());
+        }
+        web_->Start();
+    }
+
+    // ---------- estados de XiaoZhi ----------
+public:
+    void OnStateChanged() {
+        auto& app = Application::GetInstance();
+        auto state = app.GetDeviceState();
+        display_->OnDeviceState(state);
+        if (state != kDeviceStateIdle) {
+            TouchInput();
+        }
+        if (state == kDeviceStateSpeaking) {
+            if (ringing_) ringing_spoke_ = true;
+            if (night_pending_) night_spoke_ = true;
+        }
+        if (state == kDeviceStateListening &&
+            ((night_pending_ && night_spoke_) || (ringing_ && ringing_spoke_))) {
+            // Después de despedirse (modo noche) o de avisar la alarma, no seguir escuchando
+            app.Schedule([&app]() { app.StopListening(); });
+        }
+        if (state == kDeviceStateIdle) {
+            if (night_pending_) {
+                app.Schedule([this]() { EnterNight(); });
+            } else if (night_ || muted_) {
+                // XiaoZhi vuelve a prender la palabra de activación al quedar en reposo
+                app.Schedule([&app]() { app.GetAudioService().EnableWakeWordDetection(false); });
+            }
+        }
+    }
+
+private:
+    // ---------- micrófono silenciado ----------
+    void SetMuted(bool muted) {
+        muted_ = muted;
+        auto& app = Application::GetInstance();
+        display_->SetMicMuted(muted);
+        display_->ShowNotification(muted ? "Micrófono silenciado" : "Micrófono activado");
+        if (muted) {
+            if (app.GetDeviceState() == kDeviceStateListening) {
+                app.StopListening();
+            }
+            app.GetAudioService().EnableWakeWordDetection(false);
+        } else if (app.GetDeviceState() == kDeviceStateIdle && !night_) {
+            app.GetAudioService().EnableWakeWordDetection(true);
+        }
+    }
+
+    // ---------- modo noche ----------
+    void EnterNight() {
+        night_pending_ = false;
+        night_ = true;
+        display_->ShowPage(kPageFace);
+        display_->SetNight(true);
+        GetBacklight()->SetBrightness(4, false);
+        auto& app = Application::GetInstance();
+        if (app.GetDeviceState() == kDeviceStateIdle) {
+            app.GetAudioService().EnableWakeWordDetection(false);
+        }
+    }
+
+    void ExitNight() {
+        night_ = false;
+        night_pending_ = false;
+        display_->SetNight(false);
+        GetBacklight()->RestoreBrightness();
+        auto& app = Application::GetInstance();
+        if (app.GetDeviceState() == kDeviceStateIdle && !muted_) {
+            app.GetAudioService().EnableWakeWordDetection(true);
+        }
+    }
+
+    // ---------- alarma sonando ----------
+    void StartRinging() {
+        if (ringing_) {
+            return;
+        }
+        ringing_ = true;
+        ringing_spoke_ = false;
+        ringing_since_us_ = esp_timer_get_time();
+        display_->SetRinging(true);
+        if (night_) {
+            GetBacklight()->RestoreBrightness();
+        }
+        auto& app = Application::GetInstance();
+        // Que Valis lo diga con su voz (le pasamos el pedido como si se lo dijeran). Si no hay
+        // conexión o el micrófono está silenciado, suenan solo las campanitas.
+        if (!muted_ && app.GetDeviceState() == kDeviceStateIdle) {
+            app.WakeWordInvoke(
+                "Sonó una alarma. Decí solamente esta frase, sin agregar nada: Nico, se terminó el tiempo.");
+        }
+        esp_timer_start_periodic(chime_timer_, 700 * 1000);
+    }
+
+    void OnChimeTimer() {
+        if (!ringing_) {
+            return;
+        }
+        auto& app = Application::GetInstance();
+        auto state = app.GetDeviceState();
+        bool waited_long = esp_timer_get_time() - ringing_since_us_ > 15LL * 1000 * 1000;
+        // Si después de 15 s sigue escuchando (Valis no contestó), cortar para no grabar las campanitas
+        if (waited_long && state == kDeviceStateListening) {
+            app.Schedule([&app]() { app.StopListening(); });
+            return;
+        }
+        // Esperar a que Valis termine de hablar y a que no esté sonando nada
+        if ((state == kDeviceStateIdle || (waited_long && state != kDeviceStateSpeaking &&
+                                           state != kDeviceStateListening)) &&
+            app.GetAudioService().IsPlaybackIdle()) {
+            app.PlaySound(std::string_view(reinterpret_cast<const char*>(buddy_campanitas_ogg),
+                                           buddy_campanitas_ogg_len));
+        }
+    }
+
+    void StopRinging() {
+        ringing_ = false;
+        esp_timer_stop(chime_timer_);
+        display_->SetRinging(false);
+        if (night_) {
+            GetBacklight()->SetBrightness(4, false);
+        }
+        // Si quedan más alarmas que ya vencieron, sonarán en el próximo segundo
+    }
+
+    // ---------- herramientas que Valis puede usar al hablar ----------
+    std::string AlarmsJson() {
+        cJSON* list = cJSON_CreateArray();
+        time_t now = time(nullptr);
+        for (auto& a : alarms_.List()) {
+            cJSON* item = cJSON_CreateObject();
+            time_t local = a.when + BUDDY_UTC_OFFSET_SECONDS;
+            struct tm tm_local;
+            gmtime_r(&local, &tm_local);
+            char hora[8];
+            snprintf(hora, sizeof(hora), "%02d:%02d", tm_local.tm_hour, tm_local.tm_min);
+            cJSON_AddNumberToObject(item, "id", a.id);
+            cJSON_AddBoolToObject(item, "temporizador", a.is_timer);
+            cJSON_AddStringToObject(item, "hora", hora);
+            cJSON_AddNumberToObject(item, "falta_seg", (double)(a.when > now ? a.when - now : 0));
+            cJSON_AddItemToArray(list, item);
+        }
+        char* text = cJSON_PrintUnformatted(list);
+        std::string out = text ? text : "[]";
+        cJSON_free(text);
+        cJSON_Delete(list);
+        return out;
+    }
+
+    void InitializeTools() {
+        auto& mcp = McpServer::GetInstance();
+
+        mcp.AddTool("self.alarm.set_timer",
+                    "Pone un temporizador que suena dentro de un tiempo (por ejemplo: 'avisame en 10 minutos'). "
+                    "Cuando suene, el Buddy avisa a Nico y toca campanitas hasta que aprieten la perilla.",
+                    PropertyList({Property("minutes", kPropertyTypeInteger, 0, 0, 1440),
+                                  Property("seconds", kPropertyTypeInteger, 0, 0, 59)}),
+                    [this](const PropertyList& p) -> ToolResult {
+                        int total = p["minutes"].value<int>() * 60 + p["seconds"].value<int>();
+                        if (!TimeIsSet()) return std::unexpected("El reloj todavía no está en hora");
+                        int id = alarms_.AddTimer(total, "");
+                        if (id == 0) return std::unexpected("No se pudo: el tiempo es cero o ya hay 10 alarmas");
+                        return "Temporizador puesto (id " + std::to_string(id) + ")";
+                    });
+
+        mcp.AddTool("self.alarm.set_alarm",
+                    "Pone una alarma a una hora del día, en hora de Argentina (por ejemplo: 'despertame a las 7:30'). "
+                    "Suena una sola vez: hoy si esa hora todavía no pasó, si no mañana.",
+                    PropertyList({Property("hour", kPropertyTypeInteger, 0, 23),
+                                  Property("minute", kPropertyTypeInteger, 0, 0, 59)}),
+                    [this](const PropertyList& p) -> ToolResult {
+                        if (!TimeIsSet()) return std::unexpected("El reloj todavía no está en hora");
+                        int id = alarms_.AddAt(p["hour"].value<int>(), p["minute"].value<int>(), "",
+                                               BUDDY_UTC_OFFSET_SECONDS);
+                        if (id == 0) return std::unexpected("No se pudo: ya hay 10 alarmas");
+                        return "Alarma puesta (id " + std::to_string(id) + ")";
+                    });
+
+        mcp.AddTool("self.alarm.list",
+                    "Lista las alarmas y temporizadores activos, con su hora (Argentina) y los segundos que faltan.",
+                    PropertyList(), [this](const PropertyList&) -> ToolResult { return AlarmsJson(); });
+
+        mcp.AddTool("self.alarm.cancel",
+                    "Cancela una alarma o temporizador por su id (ver self.alarm.list). Con id 0 cancela todos.",
+                    PropertyList({Property("id", kPropertyTypeInteger, 0, 1000000)}),
+                    [this](const PropertyList& p) -> ToolResult {
+                        int id = p["id"].value<int>();
+                        if (id == 0) {
+                            alarms_.Clear();
+                            return std::string("Todas las alarmas canceladas");
+                        }
+                        if (!alarms_.Remove(id)) return std::unexpected("No hay una alarma con ese id");
+                        return std::string("Alarma cancelada");
+                    });
+
+        mcp.AddTool("self.weather.get",
+                    "Clima actual y del día en la ciudad configurada en el Buddy (por defecto Buenos Aires): "
+                    "temperatura, descripción, máxima y mínima.",
+                    PropertyList(), [this](const PropertyList&) -> ToolResult {
+                        auto w = weather_.Get();
+                        if (!w.valid) return std::unexpected("Todavía no hay datos del clima");
+                        char buf[200];
+                        snprintf(buf, sizeof(buf),
+                                 "{\"ciudad\":\"%s\",\"temperatura\":%.0f,\"estado\":\"%s\",\"maxima\":%.0f,\"minima\":%.0f}",
+                                 w.city.c_str(), w.temperature, BuddyWeather::Describe(w.code, w.is_day),
+                                 w.temp_max, w.temp_min);
+                        return std::string(buf);
+                    });
+
+        mcp.AddTool("self.night_mode.enable",
+                    "Pone al Buddy en modo noche cuando lo piden ('modo noche', 'a dormir'): baja el brillo, "
+                    "Valis se duerme y deja de escuchar la palabra de activación. Despedite brevemente: "
+                    "después de tu respuesta se duerme. Solo se despierta apretando la perilla.",
+                    PropertyList(), [this](const PropertyList&) -> ToolResult {
+                        night_spoke_ = false;
+                        night_pending_ = true;
+                        return std::string("Modo noche activado cuando termines de hablar");
+                    });
+    }
+
+    BuddyWebApi MakeWebApi() {
+        BuddyWebApi api;
+        api.status_json = [this]() {
+            cJSON* root = cJSON_CreateObject();
+            cJSON_AddStringToObject(root, "ciudad", weather_.GetCity().c_str());
+            Settings settings("display", false);
+            cJSON_AddNumberToObject(root, "brillo", settings.GetInt("brightness", 75));
+            cJSON_AddItemToObject(root, "alarmas", cJSON_Parse(AlarmsJson().c_str()));
+            char* text = cJSON_PrintUnformatted(root);
+            std::string out = text ? text : "{}";
+            cJSON_free(text);
+            cJSON_Delete(root);
+            return out;
+        };
+        api.set_city = [this](const std::string& city, std::string& error) {
+            return weather_.SetCity(city, error);
+        };
+        api.set_brightness = [this](int brightness) {
+            Application::GetInstance().Schedule([this, brightness]() {
+                GetBacklight()->SetBrightness(static_cast<uint8_t>(brightness), true);
+                if (night_) GetBacklight()->SetBrightness(4, false);
+            });
+        };
+        api.add_timer = [this](int minutes) { return TimeIsSet() && alarms_.AddTimer(minutes * 60, "") != 0; };
+        api.add_alarm = [this](int hour, int minute) {
+            return TimeIsSet() && alarms_.AddAt(hour, minute, "", BUDDY_UTC_OFFSET_SECONDS) != 0;
+        };
+        api.delete_alarm = [this](int id) { return alarms_.Remove(id); };
+        return api;
+    }
+
+public:
+    IaBuddyBoard() : boot_button_(BOOT_BUTTON_GPIO), state_hook_(this) {
+        InitializeSpi();
+        InitializeDisplay();
+        InitializeInputs();
+        InitializeTools();
+        InitializeTimers();
+        weather_.OnUpdated([this]() { display_->UpdateWeather(weather_.Get()); });
+        GetBacklight()->RestoreBrightness();
+        TouchInput();
+    }
+
+    virtual Led* GetLed() override { return &state_hook_; }
+
+    virtual AudioCodec* GetAudioCodec() override {
+        static NoAudioCodecSimplex audio_codec(AUDIO_INPUT_SAMPLE_RATE, AUDIO_OUTPUT_SAMPLE_RATE,
+                                               AUDIO_I2S_SPK_GPIO_BCLK, AUDIO_I2S_SPK_GPIO_LRCK,
+                                               AUDIO_I2S_SPK_GPIO_DOUT, AUDIO_I2S_MIC_GPIO_SCK,
+                                               AUDIO_I2S_MIC_GPIO_WS, AUDIO_I2S_MIC_GPIO_DIN);
+        return &audio_codec;
+    }
+
+    virtual Display* GetDisplay() override { return display_; }
+
+    virtual Backlight* GetBacklight() override {
+        static PwmBacklight backlight(DISPLAY_BACKLIGHT_PIN, DISPLAY_BACKLIGHT_OUTPUT_INVERT);
+        return &backlight;
+    }
+};
+
+void BuddyStateHook::OnStateChanged() { board_->OnStateChanged(); }
+
+DECLARE_BOARD(IaBuddyBoard);
