@@ -19,8 +19,12 @@
 #include <esp_lcd_panel_ops.h>
 #include <esp_lcd_panel_vendor.h>
 #include <esp_log.h>
+#include <esp_app_desc.h>
+#include <esp_heap_caps.h>
+#include <esp_system.h>
 #include <esp_timer.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -52,7 +56,7 @@ private:
     Knob* knob_ = nullptr;
     BuddyDisplay* display_ = nullptr;
     BuddyStateHook state_hook_;
-    BuddyAlarms alarms_;
+    BuddyAlarms alarms_{BUDDY_UTC_OFFSET_SECONDS};
     BuddyWeather weather_;
     BuddyWeb* web_ = nullptr;
     esp_lcd_panel_io_handle_t panel_io_ = nullptr;
@@ -86,6 +90,17 @@ private:
     int64_t ringing_since_us_ = 0;
     int last_clock_minute_ = -1;
     std::atomic<bool> network_ready_{false};
+    std::atomic<bool> updating_{false};  // se está cargando un firmware o caritas desde la web
+
+    // Opciones de la página web (se guardan en la memoria, espacio "buddy")
+    std::atomic<int> face_secs_{45};       // volver a la carita; 0 = nunca
+    std::atomic<int> night_brightness_{4};
+    std::atomic<bool> night_auto_{false};
+    std::atomic<int> night_from_{23 * 60};  // minutos desde la medianoche
+    std::atomic<int> night_to_{7 * 60};
+    std::atomic<bool> question_pages_{true};
+    std::atomic<bool> keep_listening_{false};
+    int last_auto_minute_ = -1;
 
     // ---------- hora local (UTC-3 fija) ----------
     static struct tm LocalNow() {
@@ -194,6 +209,7 @@ private:
 
     void OnClick() {
         TouchInput();
+        if (updating_) return;
         auto& app = Application::GetInstance();
         if (ringing_) {
             app.Schedule([this]() { StopRinging(); });
@@ -218,6 +234,7 @@ private:
 
     void OnLongPress() {
         TouchInput();
+        if (updating_) return;
         if (ringing_ || night_) {
             return;
         }
@@ -226,6 +243,7 @@ private:
 
     void OnRotate(bool clockwise) {
         TouchInput();
+        if (updating_) return;
         if (ringing_ || night_) {
             return;
         }
@@ -266,16 +284,22 @@ private:
 
     // ---------- reloj de un segundo: hora, alarmas, vuelta a la carita, red ----------
     void OnTick() {
+        if (updating_) {
+            return;
+        }
         time_t now = time(nullptr);
         if (TimeIsSet()) {
             auto due = alarms_.TakeDue(now);
             if (!due.empty()) {
                 Application::GetInstance().Schedule([this]() { StartRinging(); });
             }
+            CheckNightSchedule();
         }
         RefreshPages();
-        // Sin tocar nada por 45 s, vuelve a la carita
-        if (display_->page() != kPageFace && esp_timer_get_time() - last_input_us_ > 45LL * 1000 * 1000) {
+        // Sin tocar nada un rato (45 s por defecto), vuelve a la carita
+        int face_secs = face_secs_;
+        if (face_secs > 0 && display_->page() != kPageFace &&
+            esp_timer_get_time() - last_input_us_ > face_secs * 1000000LL) {
             display_->ShowPage(kPageFace);
         }
         if (!network_ready_) {
@@ -283,6 +307,29 @@ private:
                 network_ready_ = true;
                 Application::GetInstance().Schedule([this]() { OnNetworkReady(); });
             }
+        }
+    }
+
+    // Modo noche con horario (opcional): se duerme a la hora "desde" y se despierta a la "hasta"
+    void CheckNightSchedule() {
+        if (!night_auto_) {
+            return;
+        }
+        auto local = LocalNow();
+        int minute = local.tm_hour * 60 + local.tm_min;
+        if (minute == last_auto_minute_) {
+            return;
+        }
+        last_auto_minute_ = minute;
+        auto& app = Application::GetInstance();
+        if (minute == night_from_ && !night_) {
+            app.Schedule([this, &app]() {
+                if (!night_ && !ringing_ && app.GetDeviceState() == kDeviceStateIdle) EnterNight();
+            });
+        } else if (minute == night_to_ && night_) {
+            app.Schedule([this]() {
+                if (night_) ExitNight();
+            });
         }
     }
 
@@ -338,7 +385,7 @@ public:
         if (state == kDeviceStateListening &&
             (close_on_listen_ || (night_pending_ && night_spoke_) ||
              (ringing_ && (ringing_spoke_ || ring_invoke_pending_)) ||
-             (requested_page_ >= 0 && page_spoke_))) {
+             (requested_page_ >= 0 && page_spoke_ && !keep_listening_))) {
             // Después de despedirse (modo noche), de avisar la alarma o de contestar un pedido de
             // pantalla, no seguir escuchando: así termina la charla y se ve lo pedido. Si suena una
             // alarma en medio de una charla, también se corta.
@@ -434,7 +481,7 @@ private:
         } else if (show && (word("carita") || word("cara"))) {
             page = kPageFace;
         }
-        if (page < 0) {
+        if (page < 0 || (!show && !question_pages_)) {
             return;
         }
         ESP_LOGI(TAG, "Pantalla %d por lo que dijo: \"%s\"", page, text.c_str());
@@ -492,7 +539,7 @@ private:
         night_ = true;
         display_->ShowPage(kPageFace);
         display_->SetNight(true);
-        GetBacklight()->SetBrightness(4, false);
+        GetBacklight()->SetBrightness(static_cast<uint8_t>(night_brightness_.load()), false);
         auto& app = Application::GetInstance();
         if (app.GetDeviceState() == kDeviceStateIdle) {
             app.GetAudioService().EnableWakeWordDetection(false);
@@ -596,7 +643,7 @@ private:
         esp_timer_stop(chime_timer_);
         display_->SetRinging(false);
         if (night_) {
-            GetBacklight()->SetBrightness(4, false);
+            GetBacklight()->SetBrightness(static_cast<uint8_t>(night_brightness_.load()), false);
         }
         // Si quedan más alarmas que ya vencieron, sonarán en el próximo segundo
     }
@@ -607,15 +654,23 @@ private:
         time_t now = time(nullptr);
         for (auto& a : alarms_.List()) {
             cJSON* item = cJSON_CreateObject();
-            time_t local = a.when + BUDDY_UTC_OFFSET_SECONDS;
-            struct tm tm_local;
-            gmtime_r(&local, &tm_local);
             char hora[8];
-            snprintf(hora, sizeof(hora), "%02d:%02d", tm_local.tm_hour, tm_local.tm_min);
+            if (a.when != 0) {
+                time_t local = a.when + BUDDY_UTC_OFFSET_SECONDS;
+                struct tm tm_local;
+                gmtime_r(&local, &tm_local);
+                snprintf(hora, sizeof(hora), "%02d:%02d", tm_local.tm_hour, tm_local.tm_min);
+            } else {
+                snprintf(hora, sizeof(hora), "%02d:%02d", a.hour, a.minute);
+            }
+            if (a.days != 0) {
+                cJSON_AddStringToObject(item, "repite", BuddyAlarms::DaysText(a.days).c_str());
+            }
             cJSON_AddNumberToObject(item, "id", a.id);
             cJSON_AddBoolToObject(item, "temporizador", a.is_timer);
             cJSON_AddStringToObject(item, "hora", hora);
-            cJSON_AddNumberToObject(item, "falta_seg", (double)(a.when > now ? a.when - now : 0));
+            cJSON_AddNumberToObject(item, "falta_seg",
+                                    a.when == 0 ? -1.0 : (double)(a.when > now ? a.when - now : 0));
             cJSON_AddItemToArray(list, item);
         }
         char* text = cJSON_PrintUnformatted(list);
@@ -644,13 +699,19 @@ private:
 
         mcp.AddTool("self.alarm.set_alarm",
                     "Pone una alarma a una hora del día, en hora de Argentina (por ejemplo: 'despertame a las 7:30'). "
-                    "Suena una sola vez: hoy si esa hora todavía no pasó, si no mañana.",
+                    "Por defecto suena una sola vez (hoy si esa hora no pasó, si no mañana). Con 'repetir' "
+                    "puede sonar 'todos los dias', 'lunes a viernes' o 'fines de semana'.",
                     PropertyList({Property("hour", kPropertyTypeInteger, 0, 23),
-                                  Property("minute", kPropertyTypeInteger, 0, 0, 59)}),
+                                  Property("minute", kPropertyTypeInteger, 0, 0, 59),
+                                  Property("repetir", kPropertyTypeString, std::string("nunca"))}),
                     [this](const PropertyList& p) -> ToolResult {
                         if (!TimeIsSet()) return std::unexpected("El reloj todavía no está en hora");
-                        int id = alarms_.AddAt(p["hour"].value<int>(), p["minute"].value<int>(), "",
-                                               BUDDY_UTC_OFFSET_SECONDS);
+                        std::string rep = p["repetir"].value<std::string>();
+                        uint8_t days = 0;
+                        if (rep.find("todos") != std::string::npos) days = BuddyAlarms::kEveryDay;
+                        else if (rep.find("lunes") != std::string::npos) days = BuddyAlarms::kWeekdays;
+                        else if (rep.find("fin") != std::string::npos) days = BuddyAlarms::kWeekend;
+                        int id = alarms_.AddAt(p["hour"].value<int>(), p["minute"].value<int>(), days, "");
                         if (id == 0) return std::unexpected("No se pudo: ya hay 10 alarmas");
                         RequestPage(kPageAlarms);
                         return "Alarma puesta (id " + std::to_string(id) + ")";
@@ -722,39 +783,184 @@ private:
                     });
     }
 
-    BuddyWebApi MakeWebApi() {
-        BuddyWebApi api;
-        api.status_json = [this]() {
-            cJSON* root = cJSON_CreateObject();
-            cJSON_AddStringToObject(root, "ciudad", weather_.GetCity().c_str());
+    static std::string MinutesText(int minutes) {
+        char buf[8];
+        snprintf(buf, sizeof(buf), "%02d:%02d", (minutes / 60) % 24, minutes % 60);
+        return buf;
+    }
+
+    static int ParseMinutes(cJSON* item, int fallback) {
+        int h = 0, m = 0;
+        if (cJSON_IsString(item) && sscanf(item->valuestring, "%d:%d", &h, &m) == 2 && h >= 0 &&
+            h < 24 && m >= 0 && m < 60) {
+            return h * 60 + m;
+        }
+        return fallback;
+    }
+
+    void LoadOptions() {
+        Settings settings("buddy", false);
+        face_secs_ = settings.GetInt("face_secs", 45);
+        night_brightness_ = settings.GetInt("night_bri", 4);
+        night_auto_ = settings.GetBool("night_auto", false);
+        night_from_ = settings.GetInt("night_from", 23 * 60);
+        night_to_ = settings.GetInt("night_to", 7 * 60);
+        question_pages_ = settings.GetBool("q_pages", true);
+        keep_listening_ = settings.GetBool("keep_listen", false);
+    }
+
+    void SetOptions(cJSON* o) {
+        Settings settings("buddy", true);
+        cJSON* item;
+        if (cJSON_IsNumber(item = cJSON_GetObjectItem(o, "carita_seg"))) {
+            face_secs_ = std::max(0, std::min(600, item->valueint));
+            settings.SetInt("face_secs", face_secs_);
+        }
+        if (cJSON_IsNumber(item = cJSON_GetObjectItem(o, "noche_brillo"))) {
+            night_brightness_ = std::max(1, std::min(40, item->valueint));
+            settings.SetInt("night_bri", night_brightness_);
+            if (night_) {
+                Application::GetInstance().Schedule([this]() {
+                    if (night_ && !ringing_) {
+                        GetBacklight()->SetBrightness(static_cast<uint8_t>(night_brightness_.load()), false);
+                    }
+                });
+            }
+        }
+        if (cJSON_IsBool(item = cJSON_GetObjectItem(o, "noche_auto"))) {
+            night_auto_ = cJSON_IsTrue(item);
+            settings.SetBool("night_auto", night_auto_);
+        }
+        if ((item = cJSON_GetObjectItem(o, "noche_desde")) != nullptr) {
+            night_from_ = ParseMinutes(item, night_from_);
+            settings.SetInt("night_from", night_from_);
+        }
+        if ((item = cJSON_GetObjectItem(o, "noche_hasta")) != nullptr) {
+            night_to_ = ParseMinutes(item, night_to_);
+            settings.SetInt("night_to", night_to_);
+        }
+        if (cJSON_IsBool(item = cJSON_GetObjectItem(o, "preguntas_pantalla"))) {
+            question_pages_ = cJSON_IsTrue(item);
+            settings.SetBool("q_pages", question_pages_);
+        }
+        if (cJSON_IsBool(item = cJSON_GetObjectItem(o, "seguir_escuchando"))) {
+            keep_listening_ = cJSON_IsTrue(item);
+            settings.SetBool("keep_listen", keep_listening_);
+        }
+    }
+
+    std::string StatusJson() {
+        cJSON* root = cJSON_CreateObject();
+        cJSON_AddStringToObject(root, "ciudad", weather_.GetCity().c_str());
+        {
             Settings settings("display", false);
             cJSON_AddNumberToObject(root, "brillo", settings.GetInt("brightness", 75));
-            cJSON_AddItemToObject(root, "alarmas", cJSON_Parse(AlarmsJson().c_str()));
-            char* text = cJSON_PrintUnformatted(root);
-            std::string out = text ? text : "{}";
-            cJSON_free(text);
-            cJSON_Delete(root);
-            return out;
-        };
+        }
+        cJSON_AddNumberToObject(root, "volumen", GetAudioCodec()->output_volume());
+        cJSON_AddBoolToObject(root, "silenciado", muted_);
+        cJSON_AddItemToObject(root, "alarmas", cJSON_Parse(AlarmsJson().c_str()));
+
+        cJSON* o = cJSON_CreateObject();
+        cJSON_AddNumberToObject(o, "carita_seg", face_secs_);
+        cJSON_AddNumberToObject(o, "noche_brillo", night_brightness_);
+        cJSON_AddBoolToObject(o, "noche_auto", night_auto_);
+        cJSON_AddStringToObject(o, "noche_desde", MinutesText(night_from_).c_str());
+        cJSON_AddStringToObject(o, "noche_hasta", MinutesText(night_to_).c_str());
+        cJSON_AddBoolToObject(o, "preguntas_pantalla", question_pages_);
+        cJSON_AddBoolToObject(o, "seguir_escuchando", keep_listening_);
+        cJSON_AddItemToObject(root, "opciones", o);
+
+        cJSON* e = cJSON_CreateObject();
+        const esp_app_desc_t* desc = esp_app_get_description();
+        cJSON_AddStringToObject(e, "version", desc->version);
+        std::string built = std::string(desc->date) + " " + desc->time;
+        cJSON_AddStringToObject(e, "compilado", built.c_str());
+        std::string ip = WifiIp();
+        cJSON_AddStringToObject(e, "ip", ip.c_str());
+        cJSON_AddNumberToObject(e, "wifi", WifiManager::GetInstance().GetRssi());
+        cJSON_AddNumberToObject(e, "encendido_seg", (double)(esp_timer_get_time() / 1000000));
+        cJSON_AddNumberToObject(e, "memoria_kb", (double)(esp_get_free_heap_size() / 1024));
+        cJSON_AddItemToObject(root, "estado", e);
+
+        char* text = cJSON_PrintUnformatted(root);
+        std::string out = text ? text : "{}";
+        cJSON_free(text);
+        cJSON_Delete(root);
+        return out;
+    }
+
+    BuddyWebApi MakeWebApi() {
+        BuddyWebApi api;
+        auto& app = Application::GetInstance();
+        api.status_json = [this]() { return StatusJson(); };
         api.set_city = [this](const std::string& city, std::string& error) {
             return weather_.SetCity(city, error);
         };
-        api.set_brightness = [this](int brightness) {
-            Application::GetInstance().Schedule([this, brightness]() {
+        api.set_brightness = [this, &app](int brightness) {
+            app.Schedule([this, brightness]() {
                 GetBacklight()->SetBrightness(static_cast<uint8_t>(brightness), true);
-                if (night_) GetBacklight()->SetBrightness(4, false);
+                if (night_ && !ringing_) {
+                    GetBacklight()->SetBrightness(static_cast<uint8_t>(night_brightness_.load()), false);
+                }
             });
         };
+        api.set_volume = [this, &app](int volume) {
+            app.Schedule([this, volume]() { GetAudioCodec()->SetOutputVolume(volume); });
+        };
+        api.set_muted = [this, &app](bool muted) {
+            app.Schedule([this, muted]() {
+                if (muted_ != muted) SetMuted(muted);
+            });
+        };
+        api.test_alarm = [this, &app]() { app.Schedule([this]() { StartRinging(); }); };
         api.add_timer = [this](int minutes) { return TimeIsSet() && alarms_.AddTimer(minutes * 60, "") != 0; };
-        api.add_alarm = [this](int hour, int minute) {
-            return TimeIsSet() && alarms_.AddAt(hour, minute, "", BUDDY_UTC_OFFSET_SECONDS) != 0;
+        api.add_alarm = [this](int hour, int minute, int days) {
+            return TimeIsSet() && alarms_.AddAt(hour, minute, static_cast<uint8_t>(days), "") != 0;
         };
         api.delete_alarm = [this](int id) { return alarms_.Remove(id); };
+        api.set_options = [this](cJSON* options) { SetOptions(options); };
+        api.update_begin = [this, &app](const char* text) {
+            // Que nada lea las caritas ni la palabra mientras se reescriben
+            updating_ = true;
+            if (ringing_) {
+                app.Schedule([this]() { StopRinging(); });
+            }
+            display_->SetUpdating(true, text);
+            app.Schedule([&app]() {
+                auto st = app.GetDeviceState();
+                if (st == kDeviceStateSpeaking) app.AbortSpeaking(kAbortReasonNone);
+                if (st == kDeviceStateListening) app.StopListening();
+                app.GetAudioService().EnableWakeWordDetection(false);
+            });
+            vTaskDelay(pdMS_TO_TICKS(500));
+        };
+        api.update_progress = [this](const char* text) { display_->SetUpdating(true, text); };
+        api.update_end = [this, &app](bool restart) {
+            if (restart) {
+                display_->SetUpdating(true, "Reiniciando...");
+                xTaskCreate(
+                    [](void*) {
+                        vTaskDelay(pdMS_TO_TICKS(1500));
+                        esp_restart();
+                    },
+                    "buddy_restart", 2048, nullptr, 5, nullptr);
+                return;
+            }
+            updating_ = false;
+            display_->SetUpdating(false, "");
+            app.Schedule([this, &app]() {
+                if (app.GetDeviceState() == kDeviceStateIdle && !night_ && !muted_) {
+                    app.GetAudioService().EnableWakeWordDetection(true);
+                }
+            });
+        };
         return api;
     }
 
 public:
     IaBuddyBoard() : boot_button_(BOOT_BUTTON_GPIO), state_hook_(this) {
+        LoadOptions();
+        alarms_.Load();
         InitializeSpi();
         InitializeDisplay();
         display_->SetUserTextCallback([this](const std::string& text) { OnUserText(text); });

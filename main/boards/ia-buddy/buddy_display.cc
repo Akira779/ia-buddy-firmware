@@ -262,6 +262,18 @@ void BuddyDisplay::SetupUI() {
         lv_anim_start(&a);
     }
 
+    // ---- Actualizando (tapa todo) ----
+    update_ = CreatePage();
+    update_label_ = CreateLabel(update_, text_font, kAccent);
+    lv_obj_set_width(update_label_, LV_HOR_RES - 20);
+    lv_label_set_long_mode(update_label_, LV_LABEL_LONG_WRAP);
+    lv_obj_align(update_label_, LV_ALIGN_CENTER, 0, -14);
+    lv_obj_t* update_hint = CreateLabel(update_, text_font, kDim);
+    lv_obj_set_width(update_hint, LV_HOR_RES - 20);
+    lv_label_set_long_mode(update_hint, LV_LABEL_LONG_WRAP);
+    lv_label_set_text(update_hint, "No desenchufes el Buddy");
+    lv_obj_align(update_hint, LV_ALIGN_CENTER, 0, 30);
+
     // ---- Avisos abajo (tapan el subtítulo un rato) ----
     note_bar_ = lv_obj_create(lv_screen_active());
     lv_obj_set_size(note_bar_, LV_HOR_RES, text_font->line_height * 2 + 8);
@@ -278,6 +290,23 @@ void BuddyDisplay::SetupUI() {
     lv_label_set_long_mode(note_label_, LV_LABEL_LONG_WRAP);
     lv_obj_center(note_label_);
     lv_obj_add_flag(note_bar_, LV_OBJ_FLAG_HIDDEN);
+}
+
+void BuddyDisplay::SetUpdating(bool on, const char* text) {
+    DisplayLockGuard lock(this);
+    updating_ = on;
+    if (update_ == nullptr) {
+        return;
+    }
+    if (on) {
+        lv_label_set_text(update_label_, text != nullptr ? text : "");
+        lv_obj_remove_flag(update_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_move_foreground(update_);
+        if (gif_controller_) gif_controller_->Pause();
+    } else {
+        lv_obj_add_flag(update_, LV_OBJ_FLAG_HIDDEN);
+        if (gif_controller_ && page_ == kPageFace) gif_controller_->Start();
+    }
 }
 
 void BuddyDisplay::ShowNotification(const std::string& notification, int duration_ms) {
@@ -362,6 +391,9 @@ void BuddyDisplay::SetChatMessage(const char* role, const char* content) {
         }
         return;
     }
+    if (updating_) {
+        return;
+    }
     // El servidor a veces manda como texto el nombre de la herramienta que usa Valis
     // (por ejemplo "self.weather.get"): eso no es para mostrar
     if (content != nullptr && strstr(content, "self.") != nullptr) {
@@ -424,6 +456,9 @@ void BuddyDisplay::ShowCustomGif(const void* dsc_ptr) {
 }
 
 bool BuddyDisplay::SetEmotion(const char* emotion) {
+    if (updating_) {
+        return true;  // las caritas se están reescribiendo: no tocarlas
+    }
     bool shown = SetEmotionInternal(emotion);
     // Con otra pantalla encima, la animación de la carita no hace falta
     if (page_ != kPageFace) {
@@ -487,7 +522,7 @@ void BuddyDisplay::ShowPage(BuddyPage page) {
         }
     }
     // La animación de la carita no hace falta mientras está tapada
-    if (gif_controller_) {
+    if (gif_controller_ && !updating_) {
         if (page == kPageFace) {
             gif_controller_->Start();
         } else {

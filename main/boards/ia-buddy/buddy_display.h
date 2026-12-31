@@ -43,6 +43,8 @@ public:
     void SetNight(bool on);
     void SetRinging(bool on);
     void SetMicMuted(bool muted);
+    // Pantalla de "actualizando" que tapa todo (y deja quietas las caritas mientras se reescriben)
+    void SetUpdating(bool on, const char* text);
     // Lo que dijo el usuario (no se muestra, pero la placa lo usa para el modo noche y las pantallas)
     void SetUserTextCallback(std::function<void(const std::string&)> callback) {
         on_user_text_ = std::move(callback);
@@ -74,6 +76,9 @@ private:
     lv_timer_t* ringing_timer_ = nullptr;
     lv_obj_t* mic_label_ = nullptr;
     lv_obj_t* zzz_[3] = {};
+    lv_obj_t* update_ = nullptr;
+    lv_obj_t* update_label_ = nullptr;
+    bool updating_ = false;
     lv_obj_t* note_bar_ = nullptr;
     lv_obj_t* note_label_ = nullptr;
     lv_timer_t* note_timer_ = nullptr;
