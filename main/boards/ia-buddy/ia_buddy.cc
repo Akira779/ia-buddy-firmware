@@ -71,6 +71,9 @@ private:
     std::atomic<bool> chime_pending_{false};
     std::atomic<int> requested_page_{-1};  // pantalla pedida por voz, se muestra al terminar la charla
     std::atomic<bool> page_spoke_{false};  // Valis ya contestó el pedido de pantalla
+    bool closing_ = false;                  // ya se pidió cerrar la charla (solo tarea principal)
+    std::atomic<bool> ring_invoke_pending_{false};  // falta que Valis avise la alarma
+    std::atomic<bool> close_on_listen_{false};      // cerrar la charla apenas vuelva a escuchar
 
     std::atomic<bool> night_{false};
     std::atomic<bool> night_pending_{false};
@@ -329,12 +332,24 @@ public:
             if (night_pending_) night_spoke_ = true;
             if (requested_page_ >= 0) page_spoke_ = true;
         }
+        if (state != kDeviceStateListening) {
+            closing_ = false;
+        }
         if (state == kDeviceStateListening &&
-            ((night_pending_ && night_spoke_) || (ringing_ && ringing_spoke_) ||
+            (close_on_listen_ || (night_pending_ && night_spoke_) ||
+             (ringing_ && (ringing_spoke_ || ring_invoke_pending_)) ||
              (requested_page_ >= 0 && page_spoke_))) {
             // Después de despedirse (modo noche), de avisar la alarma o de contestar un pedido de
-            // pantalla, no seguir escuchando: así termina la charla y se ve lo pedido
-            app.Schedule([&app]() { app.StopListening(); });
+            // pantalla, no seguir escuchando: así termina la charla y se ve lo pedido. Si suena una
+            // alarma en medio de una charla, también se corta.
+            app.Schedule([this]() { EndConversation(); });
+        }
+        if (state == kDeviceStateIdle) {
+            close_on_listen_ = false;
+        }
+        if (state == kDeviceStateIdle && ringing_ && ring_invoke_pending_) {
+            ring_invoke_pending_ = false;
+            app.Schedule([this]() { InvokeAlarmVoice(); });
         }
         if (state == kDeviceStateIdle && !night_pending_) {
             int page = requested_page_.exchange(-1);
@@ -353,6 +368,19 @@ public:
     }
 
 private:
+    // Termina la charla cerrando el canal de audio. Con solo "dejar de escuchar", el servidor
+    // igual procesa lo último que oyó (a veces entiende un "gracias" que nadie dijo y contesta
+    // "de nada"). Corre en la tarea principal.
+    void EndConversation() {
+        auto& app = Application::GetInstance();
+        auto st = app.GetDeviceState();
+        if (closing_ || st != kDeviceStateListening) {
+            return;
+        }
+        closing_ = true;
+        app.ToggleChatState();  // escuchando: cierra el canal y queda en reposo
+    }
+
     void ShowPageFromVoice(BuddyPage page) {
         TouchInput();
         display_->ShowPage(page);
@@ -399,7 +427,9 @@ private:
         } else if (word("clima") || word("temperatura") || word("llueve") || word("llover") ||
                    word("lluvia") || word("pron\xc3\xb3stico") || word("pronostico")) {
             page = kPageWeather;
-        } else if (has("alarma") || has("temporizador") || word("avisame") || word("despertame")) {
+        } else if (has("alarma") || has("temporizador") || has("avisam") || has("av\xc3\xadsam") ||
+                   has("despertame") || has("despi\xc3\xa9rtame") || has("recordame") ||
+                   has("record\xc3\xa1me")) {
             page = kPageAlarms;
         } else if (show && (word("carita") || word("cara"))) {
             page = kPageFace;
@@ -413,6 +443,24 @@ private:
             requested_page_ = page;
         }
         Application::GetInstance().Schedule([this, page]() { ShowPageNow(static_cast<BuddyPage>(page)); });
+    }
+
+    // Pantalla pedida desde una herramienta de Valis: en reposo se muestra ya; en charla, se
+    // muestra ya con voz en off y la charla se cierra cuando Valis termina de contestar.
+    void RequestPage(BuddyPage page) {
+        auto& app = Application::GetInstance();
+        auto st = app.GetDeviceState();
+        if (st != kDeviceStateIdle && requested_page_ != page) {
+            page_spoke_ = st == kDeviceStateSpeaking;
+            requested_page_ = page;
+        }
+        app.Schedule([this, page]() {
+            if (Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
+                ShowPageFromVoice(page);
+            } else {
+                ShowPageNow(page);
+            }
+        });
     }
 
     // Cambia ya de pantalla, aunque la charla siga (Valis habla de fondo)
@@ -476,12 +524,33 @@ private:
         }
         auto& app = Application::GetInstance();
         // Que Valis lo diga con su voz (le pasamos el pedido como si se lo dijeran). Si no hay
-        // conexión o el micrófono está silenciado, suenan solo las campanitas.
-        if (!muted_ && app.GetDeviceState() == kDeviceStateIdle) {
-            app.WakeWordInvoke(
-                "Sonó una alarma. Decí solamente esta frase, sin agregar nada: Nico, se terminó el tiempo.");
+        // conexión o el micrófono está silenciado, suenan solo las campanitas. Si hay una charla
+        // en curso, primero se corta y el aviso sale al quedar en reposo.
+        ring_invoke_pending_ = false;
+        if (!muted_) {
+            auto st = app.GetDeviceState();
+            if (st == kDeviceStateIdle) {
+                InvokeAlarmVoice();
+            } else {
+                ring_invoke_pending_ = true;
+                if (st == kDeviceStateSpeaking) {
+                    app.AbortSpeaking(kAbortReasonNone);
+                } else {
+                    EndConversation();
+                }
+            }
         }
         esp_timer_start_periodic(chime_timer_, 700 * 1000);
+    }
+
+    void InvokeAlarmVoice() {
+        auto& app = Application::GetInstance();
+        if (!ringing_ || muted_ || app.GetDeviceState() != kDeviceStateIdle) {
+            return;
+        }
+        ringing_since_us_ = esp_timer_get_time();
+        app.WakeWordInvoke(
+            "Sonó una alarma. Decí solamente esta frase, sin agregar nada: Nico, se terminó el tiempo.");
     }
 
     void OnChimeTimer() {
@@ -490,10 +559,10 @@ private:
         }
         auto& app = Application::GetInstance();
         auto state = app.GetDeviceState();
-        bool waited_long = esp_timer_get_time() - ringing_since_us_ > 15LL * 1000 * 1000;
-        // Si después de 15 s sigue escuchando (Valis no contestó), cortar para no grabar las campanitas
+        bool waited_long = esp_timer_get_time() - ringing_since_us_ > 8LL * 1000 * 1000;
+        // Si después de 8 s sigue escuchando (Valis no contestó), cortar para no grabar las campanitas
         if (waited_long && state == kDeviceStateListening) {
-            app.Schedule([&app]() { app.StopListening(); });
+            app.Schedule([this]() { EndConversation(); });
             return;
         }
         // Esperar a que Valis termine de hablar y a que no esté sonando nada
@@ -514,6 +583,16 @@ private:
 
     void StopRinging() {
         ringing_ = false;
+        ring_invoke_pending_ = false;
+        // Apagar también la voz o la escucha que haya abierto el aviso
+        auto& app = Application::GetInstance();
+        auto st = app.GetDeviceState();
+        if (st == kDeviceStateSpeaking) {
+            app.AbortSpeaking(kAbortReasonNone);
+            close_on_listen_ = true;  // al volver a escuchar, se cierra
+        } else if (st == kDeviceStateListening) {
+            EndConversation();
+        }
         esp_timer_stop(chime_timer_);
         display_->SetRinging(false);
         if (night_) {
@@ -559,6 +638,7 @@ private:
                         if (!TimeIsSet()) return std::unexpected("El reloj todavía no está en hora");
                         int id = alarms_.AddTimer(total, "");
                         if (id == 0) return std::unexpected("No se pudo: el tiempo es cero o ya hay 10 alarmas");
+                        RequestPage(kPageAlarms);
                         return "Temporizador puesto (id " + std::to_string(id) + ")";
                     });
 
@@ -572,12 +652,16 @@ private:
                         int id = alarms_.AddAt(p["hour"].value<int>(), p["minute"].value<int>(), "",
                                                BUDDY_UTC_OFFSET_SECONDS);
                         if (id == 0) return std::unexpected("No se pudo: ya hay 10 alarmas");
+                        RequestPage(kPageAlarms);
                         return "Alarma puesta (id " + std::to_string(id) + ")";
                     });
 
         mcp.AddTool("self.alarm.list",
                     "Lista las alarmas y temporizadores activos, con su hora (Argentina) y los segundos que faltan.",
-                    PropertyList(), [this](const PropertyList&) -> ToolResult { return AlarmsJson(); });
+                    PropertyList(), [this](const PropertyList&) -> ToolResult {
+                        RequestPage(kPageAlarms);
+                        return AlarmsJson();
+                    });
 
         mcp.AddTool("self.alarm.cancel",
                     "Cancela una alarma o temporizador por su id (ver self.alarm.list). Con id 0 cancela todos.",
@@ -619,20 +703,8 @@ private:
                         if (name == "clima") page = kPageWeather;
                         if (name == "alarmas") page = kPageAlarms;
                         if (page < 0) return std::unexpected("Pantallas: carita, reloj, clima o alarmas");
-                        auto st = Application::GetInstance().GetDeviceState();
-                        if (st == kDeviceStateIdle) {
-                            Application::GetInstance().Schedule(
-                                [this, page]() { ShowPageFromVoice(static_cast<BuddyPage>(page)); });
-                            return std::string("Listo");
-                        }
-                        // Si Valis ya está hablando cuando pide la pantalla, esa respuesta cuenta
-                        if (requested_page_ != page) {
-                            page_spoke_ = st == kDeviceStateSpeaking;
-                            requested_page_ = page;
-                        }
-                        Application::GetInstance().Schedule(
-                            [this, page]() { ShowPageNow(static_cast<BuddyPage>(page)); });
-                        return std::string("Se muestra al terminar de hablar");
+                        RequestPage(static_cast<BuddyPage>(page));
+                        return std::string("Listo, ya se ve en la pantalla");
                     });
 
         mcp.AddTool("self.night_mode.enable",
