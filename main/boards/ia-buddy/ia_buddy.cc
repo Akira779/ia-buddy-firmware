@@ -69,6 +69,7 @@ private:
     static constexpr uint32_t kEvChime = 1 << 3;
     std::atomic<bool> chime_pending_{false};
     std::atomic<int> requested_page_{-1};  // pantalla pedida por voz, se muestra al terminar la charla
+    std::atomic<bool> page_spoke_{false};  // Valis ya contestó el pedido de pantalla
 
     std::atomic<bool> night_{false};
     std::atomic<bool> night_pending_{false};
@@ -321,10 +322,13 @@ public:
         if (state == kDeviceStateSpeaking) {
             if (ringing_) ringing_spoke_ = true;
             if (night_pending_) night_spoke_ = true;
+            if (requested_page_ >= 0) page_spoke_ = true;
         }
         if (state == kDeviceStateListening &&
-            ((night_pending_ && night_spoke_) || (ringing_ && ringing_spoke_))) {
-            // Después de despedirse (modo noche) o de avisar la alarma, no seguir escuchando
+            ((night_pending_ && night_spoke_) || (ringing_ && ringing_spoke_) ||
+             (requested_page_ >= 0 && page_spoke_))) {
+            // Después de despedirse (modo noche), de avisar la alarma o de contestar un pedido de
+            // pantalla, no seguir escuchando: así termina la charla y se ve lo pedido
             app.Schedule([&app]() { app.StopListening(); });
         }
         if (state == kDeviceStateIdle && !night_pending_) {
@@ -368,10 +372,13 @@ private:
             return;
         }
         if (has("reloj") || has("qu\xc3\xa9 hora") || has("que hora")) {
+            page_spoke_ = false;
             requested_page_ = kPageClock;
         } else if (has("clima")) {
+            page_spoke_ = false;
             requested_page_ = kPageWeather;
         } else if (has("alarma") || has("temporizador") || has("avisame") || has("despertame")) {
+            page_spoke_ = false;
             requested_page_ = kPageAlarms;
         }
     }
@@ -573,6 +580,8 @@ private:
                         if (name == "clima") page = kPageWeather;
                         if (name == "alarmas") page = kPageAlarms;
                         if (page < 0) return std::unexpected("Pantallas: carita, reloj, clima o alarmas");
+                        // Si Valis ya está hablando cuando pide la pantalla, esa respuesta cuenta
+                        page_spoke_ = Application::GetInstance().GetDeviceState() == kDeviceStateSpeaking;
                         requested_page_ = page;
                         return std::string("Se muestra al terminar de hablar");
                     });
