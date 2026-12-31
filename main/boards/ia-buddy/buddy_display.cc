@@ -261,6 +261,54 @@ void BuddyDisplay::SetupUI() {
         lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
         lv_anim_start(&a);
     }
+
+    // ---- Avisos abajo (tapan el subtítulo un rato) ----
+    note_bar_ = lv_obj_create(lv_screen_active());
+    lv_obj_set_size(note_bar_, LV_HOR_RES, text_font->line_height * 2 + 8);
+    lv_obj_set_style_radius(note_bar_, 0, 0);
+    lv_obj_set_style_border_width(note_bar_, 0, 0);
+    lv_obj_set_style_pad_all(note_bar_, 4, 0);
+    lv_obj_set_style_bg_color(note_bar_, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(note_bar_, LV_OPA_COVER, 0);
+    lv_obj_set_scrollbar_mode(note_bar_, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_remove_flag(note_bar_, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_align(note_bar_, LV_ALIGN_BOTTOM_MID, 0, 0);
+    note_label_ = CreateLabel(note_bar_, text_font, kAccent);
+    lv_obj_set_width(note_label_, LV_HOR_RES - 8);
+    lv_label_set_long_mode(note_label_, LV_LABEL_LONG_WRAP);
+    lv_obj_center(note_label_);
+    lv_obj_add_flag(note_bar_, LV_OBJ_FLAG_HIDDEN);
+}
+
+void BuddyDisplay::ShowNotification(const std::string& notification, int duration_ms) {
+    ShowNotification(notification.c_str(), duration_ms);
+}
+
+void BuddyDisplay::ShowNotification(const char* notification, int duration_ms) {
+    if (notification == nullptr) {
+        return;
+    }
+    DisplayLockGuard lock(this);
+    if (note_bar_ == nullptr) {
+        SpiLcdDisplay::ShowNotification(notification, duration_ms);
+        return;
+    }
+    lv_label_set_text(note_label_, notification);
+    lv_obj_center(note_label_);
+    lv_obj_remove_flag(note_bar_, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_foreground(note_bar_);
+    if (note_timer_ != nullptr) {
+        lv_timer_delete(note_timer_);
+        note_timer_ = nullptr;
+    }
+    note_timer_ = lv_timer_create(
+        [](lv_timer_t* t) {
+            auto self = static_cast<BuddyDisplay*>(lv_timer_get_user_data(t));
+            lv_obj_add_flag(self->note_bar_, LV_OBJ_FLAG_HIDDEN);
+            self->note_timer_ = nullptr;
+            lv_timer_delete(t);
+        },
+        duration_ms > 0 ? duration_ms : 3000, this);
 }
 
 void BuddyDisplay::SetNetworkColor(lv_color_t color) {
@@ -309,6 +357,9 @@ void BuddyDisplay::SetTheme(Theme* theme) {
 void BuddyDisplay::SetChatMessage(const char* role, const char* content) {
     // No mostrar lo que dice el usuario: solo lo que dice Valis
     if (role != nullptr && strcmp(role, "user") == 0) {
+        if (content != nullptr && content[0] != '\0' && on_user_text_) {
+            on_user_text_(content);
+        }
         return;
     }
     SpiLcdDisplay::SetChatMessage(role, content);

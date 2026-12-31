@@ -5,6 +5,7 @@
 #include "display/lcd_display.h"
 
 #include <ctime>
+#include <functional>
 #include <string>
 
 #include "buddy_weather.h"
@@ -25,6 +26,9 @@ public:
     virtual void SetChatMessage(const char* role, const char* content) override;
     virtual bool SetEmotion(const char* emotion) override;
     virtual void SetTheme(Theme* theme) override;
+    // Avisos abajo, sobre el subtítulo (arriba no entran los largos)
+    virtual void ShowNotification(const char* notification, int duration_ms = 3000) override;
+    virtual void ShowNotification(const std::string& notification, int duration_ms = 3000) override;
 
     // Propias
     void OnDeviceState(DeviceState state);
@@ -37,6 +41,10 @@ public:
     void SetNight(bool on);
     void SetRinging(bool on);
     void SetMicMuted(bool muted);
+    // Lo que dijo el usuario (no se muestra, pero la placa lo usa para el modo noche y las pantallas)
+    void SetUserTextCallback(std::function<void(const std::string&)> callback) {
+        on_user_text_ = std::move(callback);
+    }
 
 private:
     BuddyPage page_ = kPageFace;
@@ -63,6 +71,10 @@ private:
     lv_timer_t* ringing_timer_ = nullptr;
     lv_obj_t* mic_label_ = nullptr;
     lv_obj_t* zzz_[3] = {};
+    lv_obj_t* note_bar_ = nullptr;
+    lv_obj_t* note_label_ = nullptr;
+    lv_timer_t* note_timer_ = nullptr;
+    std::function<void(const std::string&)> on_user_text_;
     int ringing_frame_ = 0;
     int line_height_ = 0;
     static void SubtitleAnim(void* obj, int32_t v);

@@ -89,6 +89,7 @@ bool BuddyWeb::Start() {
     config.ctrl_port = 32769;  // distinto del portal de configuración del WiFi
     config.stack_size = 10240;  // cambiar la ciudad hace una consulta HTTPS desde acá
     config.max_uri_handlers = 8;
+    config.max_open_sockets = 3;  // la placa tiene pocos sockets y XiaoZhi ya usa algunos
     config.lru_purge_enable = true;
     config.uri_match_fn = httpd_uri_match_wildcard;
     if (httpd_start(&server_, &config) != ESP_OK) {

@@ -68,6 +68,7 @@ private:
     static constexpr uint32_t kEvRotateCcw = 1 << 2;
     static constexpr uint32_t kEvChime = 1 << 3;
     std::atomic<bool> chime_pending_{false};
+    std::atomic<int> requested_page_{-1};  // pantalla pedida por voz, se muestra al terminar la charla
 
     std::atomic<bool> night_{false};
     std::atomic<bool> night_pending_{false};
@@ -142,6 +143,7 @@ private:
                 return;
             }
             last_knob_us_ = now;
+            ESP_LOGI(TAG, "Perilla: giro %s", clockwise ? "derecha" : "izquierda");
             Notify(clockwise ? kEvRotateCw : kEvRotateCcw);
         });
     }
@@ -153,6 +155,7 @@ private:
     }
 
     void UiTask() {
+        ESP_LOGI(TAG, "Tarea buddy_ui en marcha");
         while (true) {
             uint32_t bits = 0;
             xTaskNotifyWait(0, UINT32_MAX, &bits, portMAX_DELAY);
@@ -220,7 +223,9 @@ private:
         if (ringing_ || night_) {
             return;
         }
-        if (Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
+        auto state = Application::GetInstance().GetDeviceState();
+        if (state != kDeviceStateIdle) {
+            ESP_LOGI(TAG, "Perilla: no cambio de pantalla (estado %d)", static_cast<int>(state));
             return;  // durante la charla queda la carita
         }
         int page = static_cast<int>(display_->page()) + (clockwise ? 1 : -1);
@@ -295,6 +300,7 @@ private:
     }
 
     void OnNetworkReady() {
+        ESP_LOGI(TAG, "Red lista (%s): arranco el clima y la página web", WifiIp().c_str());
         weather_.Start();
         weather_.RequestUpdate();
         if (web_ == nullptr) {
@@ -321,6 +327,12 @@ public:
             // Después de despedirse (modo noche) o de avisar la alarma, no seguir escuchando
             app.Schedule([&app]() { app.StopListening(); });
         }
+        if (state == kDeviceStateIdle && !night_pending_) {
+            int page = requested_page_.exchange(-1);
+            if (page >= 0 && page < kPageCount) {
+                ShowPageFromVoice(static_cast<BuddyPage>(page));
+            }
+        }
         if (state == kDeviceStateIdle) {
             if (night_pending_) {
                 app.Schedule([this]() { EnterNight(); });
@@ -332,6 +344,38 @@ public:
     }
 
 private:
+    void ShowPageFromVoice(BuddyPage page) {
+        TouchInput();
+        display_->ShowPage(page);
+        if (page == kPageWeather) {
+            display_->UpdateWeather(weather_.Get());
+        }
+        RefreshPages();
+    }
+
+    // Lo que dijo el usuario. Si Valis no usa sus herramientas, igual se entiende el pedido.
+    void OnUserText(const std::string& text) {
+        std::string t;
+        t.reserve(text.size());
+        for (unsigned char c : text) {
+            t += static_cast<char>(tolower(c));
+        }
+        auto has = [&t](const char* word) { return t.find(word) != std::string::npos; };
+        if (has("modo noche") || has("a dormir")) {
+            ESP_LOGI(TAG, "Pedido de modo noche: \"%s\"", text.c_str());
+            night_spoke_ = false;
+            night_pending_ = true;
+            return;
+        }
+        if (has("reloj") || has("qu\xc3\xa9 hora") || has("que hora")) {
+            requested_page_ = kPageClock;
+        } else if (has("clima")) {
+            requested_page_ = kPageWeather;
+        } else if (has("alarma") || has("temporizador") || has("avisame") || has("despertame")) {
+            requested_page_ = kPageAlarms;
+        }
+    }
+
     // ---------- micrófono silenciado ----------
     void SetMuted(bool muted) {
         muted_ = muted;
@@ -350,6 +394,7 @@ private:
 
     // ---------- modo noche ----------
     void EnterNight() {
+        ESP_LOGI(TAG, "Modo noche");
         night_pending_ = false;
         night_ = true;
         display_->ShowPage(kPageFace);
@@ -516,6 +561,22 @@ private:
                         return std::string(buf);
                     });
 
+        mcp.AddTool("self.screen.show",
+                    "Muestra una pantalla del Buddy cuando termina la charla: 'carita', 'reloj', 'clima' o "
+                    "'alarmas'. Usala si te piden ver la hora, el clima o las alarmas en la pantalla.",
+                    PropertyList({Property("pantalla", kPropertyTypeString)}),
+                    [this](const PropertyList& p) -> ToolResult {
+                        std::string name = p["pantalla"].value<std::string>();
+                        int page = -1;
+                        if (name == "carita") page = kPageFace;
+                        if (name == "reloj") page = kPageClock;
+                        if (name == "clima") page = kPageWeather;
+                        if (name == "alarmas") page = kPageAlarms;
+                        if (page < 0) return std::unexpected("Pantallas: carita, reloj, clima o alarmas");
+                        requested_page_ = page;
+                        return std::string("Se muestra al terminar de hablar");
+                    });
+
         mcp.AddTool("self.night_mode.enable",
                     "Pone al Buddy en modo noche cuando lo piden ('modo noche', 'a dormir'): baja el brillo, "
                     "Valis se duerme y deja de escuchar la palabra de activación. Despedite brevemente: "
@@ -562,6 +623,7 @@ public:
     IaBuddyBoard() : boot_button_(BOOT_BUTTON_GPIO), state_hook_(this) {
         InitializeSpi();
         InitializeDisplay();
+        display_->SetUserTextCallback([this](const std::string& text) { OnUserText(text); });
         InitializeInputs();
         InitializeTools();
         InitializeTimers();
