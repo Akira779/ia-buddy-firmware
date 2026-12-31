@@ -362,6 +362,11 @@ void BuddyDisplay::SetChatMessage(const char* role, const char* content) {
         }
         return;
     }
+    // El servidor a veces manda como texto el nombre de la herramienta que usa Valis
+    // (por ejemplo "self.weather.get"): eso no es para mostrar
+    if (content != nullptr && strstr(content, "self.") != nullptr) {
+        return;
+    }
     SpiLcdDisplay::SetChatMessage(role, content);
 
     DisplayLockGuard lock(this);
