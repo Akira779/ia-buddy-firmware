@@ -16,6 +16,8 @@
 
 #define TAG "BuddyDisplay"
 
+LV_FONT_DECLARE(BUILTIN_TEXT_FONT);
+LV_FONT_DECLARE(BUILTIN_ICON_FONT);
 LV_FONT_DECLARE(lv_font_montserrat_40);
 LV_FONT_DECLARE(lv_font_montserrat_48);
 
@@ -128,9 +130,16 @@ void BuddyDisplay::SetupUI() {
     SpiLcdDisplay::SetupUI();
 
     DisplayLockGuard lock(this);
-    auto lvgl_theme = static_cast<LvglTheme*>(current_theme_);
-    const lv_font_t* text_font = lvgl_theme->text_font()->font();
-    const lv_font_t* icon_font = lvgl_theme->icon_font()->font();
+    // Fuentes fijas del firmware, no las del tema: cuando se cargan las caritas de 0x800000,
+    // XiaoZhi cambia la fuente del tema y borra la anterior. Una etiqueta que apuntara a esa
+    // fuente borrada cuelga la placa (pasó en la primera prueba). Estas no se borran nunca y
+    // además traen acentos, ñ, ¿, ¡ y °.
+    const lv_font_t* text_font = &BUILTIN_TEXT_FONT;
+    const lv_font_t* icon_font = &BUILTIN_ICON_FONT;
+
+    // Avisos de arriba con la misma fuente fija (la de las caritas puede no tener acentos)
+    if (status_label_ != nullptr) lv_obj_set_style_text_font(status_label_, text_font, 0);
+    if (notification_label_ != nullptr) lv_obj_set_style_text_font(notification_label_, text_font, 0);
 
     // Subir el dibujo para que el texto de abajo no tape los zapatos
     if (emoji_box_ != nullptr) {
@@ -140,6 +149,7 @@ void BuddyDisplay::SetupUI() {
     // más larga, el texto sube de a poco (ver SetChatMessage)
     if (chat_message_label_ != nullptr && bottom_bar_ != nullptr) {
         line_height_ = text_font->line_height;
+        lv_obj_set_style_text_font(chat_message_label_, text_font, 0);
         lv_label_set_long_mode(chat_message_label_, LV_LABEL_LONG_WRAP);
         lv_obj_set_height(chat_message_label_, LV_SIZE_CONTENT);
         lv_obj_align(chat_message_label_, LV_ALIGN_TOP_MID, 0, 0);
