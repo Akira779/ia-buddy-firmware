@@ -20,6 +20,7 @@ class BuddyWeb {
 public:
     explicit BuddyWeb(BuddyWebApi api) : api_(std::move(api)) {}
     bool Start();
+    void Stop();  // libera el puerto 80 (lo usa el portal de configuración del WiFi)
     bool IsRunning() const { return server_ != nullptr; }
 
 private:

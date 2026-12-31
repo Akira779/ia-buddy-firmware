@@ -358,7 +358,7 @@ void BuddyDisplay::ShowCustomGif(const void* dsc_ptr) {
 }
 
 bool BuddyDisplay::SetEmotion(const char* emotion) {
-    if (emotion != nullptr) {
+    if (emotion != nullptr && emotion != last_emotion_.c_str()) {
         last_emotion_ = emotion;
     }
     auto state = Application::GetInstance().GetDeviceState();

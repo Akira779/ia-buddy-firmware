@@ -67,7 +67,7 @@ void BuddyWeather::Start() {
     if (task_ != nullptr) {
         return;
     }
-    xTaskCreate([](void* arg) { static_cast<BuddyWeather*>(arg)->Task(); }, "buddy_weather", 6144,
+    xTaskCreate([](void* arg) { static_cast<BuddyWeather*>(arg)->Task(); }, "buddy_weather", 10240,
                 this, 2, &task_);
 }
 

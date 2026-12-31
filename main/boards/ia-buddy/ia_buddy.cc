@@ -58,6 +58,16 @@ private:
     esp_lcd_panel_handle_t panel_ = nullptr;
     esp_timer_handle_t tick_timer_ = nullptr;
     esp_timer_handle_t chime_timer_ = nullptr;
+    TaskHandle_t ui_task_ = nullptr;
+
+    // Avisos para la tarea propia de la placa. Los temporizadores y la perilla corren en la tarea
+    // de esp_timer, que tiene poca memoria y la comparten todos: ahí solo se avisa, y el trabajo
+    // (pantalla, alarmas) se hace en ui_task_.
+    static constexpr uint32_t kEvTick = 1 << 0;
+    static constexpr uint32_t kEvRotateCw = 1 << 1;
+    static constexpr uint32_t kEvRotateCcw = 1 << 2;
+    static constexpr uint32_t kEvChime = 1 << 3;
+    std::atomic<bool> chime_pending_{false};
 
     std::atomic<bool> night_{false};
     std::atomic<bool> night_pending_{false};
@@ -69,7 +79,7 @@ private:
     int64_t last_knob_us_ = 0;
     int64_t ringing_since_us_ = 0;
     int last_clock_minute_ = -1;
-    bool network_ready_ = false;
+    std::atomic<bool> network_ready_{false};
 
     // ---------- hora local (UTC-3 fija) ----------
     static struct tm LocalNow() {
@@ -125,19 +135,47 @@ private:
         boot_button_.OnDoubleClick([this]() { ShowWebAddress(); });
 
         knob_ = new Knob(KNOB_GPIO_A, KNOB_GPIO_B);
-        knob_->OnRotate([this](bool clockwise) { OnRotate(clockwise); });
+        knob_->OnRotate([this](bool clockwise) {
+            // La KY-040 a veces manda más de un paso por "clic": uno cada 150 ms como máximo
+            int64_t now = esp_timer_get_time();
+            if (now - last_knob_us_ < 150 * 1000) {
+                return;
+            }
+            last_knob_us_ = now;
+            Notify(clockwise ? kEvRotateCw : kEvRotateCcw);
+        });
+    }
+
+    void Notify(uint32_t bits) {
+        if (ui_task_ != nullptr) {
+            xTaskNotify(ui_task_, bits, eSetBits);
+        }
+    }
+
+    void UiTask() {
+        while (true) {
+            uint32_t bits = 0;
+            xTaskNotifyWait(0, UINT32_MAX, &bits, portMAX_DELAY);
+            if (bits & kEvRotateCw) OnRotate(true);
+            if (bits & kEvRotateCcw) OnRotate(false);
+            if (bits & kEvTick) OnTick();
+            if (bits & kEvChime) OnChimeTimer();
+        }
     }
 
     void InitializeTimers() {
+        xTaskCreate([](void* arg) { static_cast<IaBuddyBoard*>(arg)->UiTask(); }, "buddy_ui", 6144,
+                    this, 3, &ui_task_);
+
         esp_timer_create_args_t tick = {};
-        tick.callback = [](void* arg) { static_cast<IaBuddyBoard*>(arg)->OnTick(); };
+        tick.callback = [](void* arg) { static_cast<IaBuddyBoard*>(arg)->Notify(kEvTick); };
         tick.arg = this;
         tick.name = "buddy_tick";
         ESP_ERROR_CHECK(esp_timer_create(&tick, &tick_timer_));
         ESP_ERROR_CHECK(esp_timer_start_periodic(tick_timer_, 1000 * 1000));
 
         esp_timer_create_args_t chime = {};
-        chime.callback = [](void* arg) { static_cast<IaBuddyBoard*>(arg)->OnChimeTimer(); };
+        chime.callback = [](void* arg) { static_cast<IaBuddyBoard*>(arg)->Notify(kEvChime); };
         chime.arg = this;
         chime.name = "buddy_chime";
         ESP_ERROR_CHECK(esp_timer_create(&chime, &chime_timer_));
@@ -178,12 +216,6 @@ private:
     }
 
     void OnRotate(bool clockwise) {
-        int64_t now = esp_timer_get_time();
-        // La KY-040 a veces manda más de un paso por "clic": uno cada 150 ms como máximo
-        if (now - last_knob_us_ < 150 * 1000) {
-            return;
-        }
-        last_knob_us_ = now;
         TouchInput();
         if (ringing_ || night_) {
             return;
@@ -377,9 +409,16 @@ private:
         // Esperar a que Valis termine de hablar y a que no esté sonando nada
         if ((state == kDeviceStateIdle || (waited_long && state != kDeviceStateSpeaking &&
                                            state != kDeviceStateListening)) &&
-            app.GetAudioService().IsPlaybackIdle()) {
-            app.PlaySound(std::string_view(reinterpret_cast<const char*>(buddy_campanitas_ogg),
-                                           buddy_campanitas_ogg_len));
+            !chime_pending_ && app.GetAudioService().IsPlaybackIdle()) {
+            // El sonido se manda desde la tarea principal de XiaoZhi, como todos sus sonidos
+            chime_pending_ = true;
+            app.Schedule([this, &app]() {
+                if (ringing_ && app.GetAudioService().IsPlaybackIdle()) {
+                    app.PlaySound(std::string_view(reinterpret_cast<const char*>(buddy_campanitas_ogg),
+                                                   buddy_campanitas_ogg_len));
+                }
+                chime_pending_ = false;
+            });
         }
     }
 
@@ -532,6 +571,22 @@ public:
     }
 
     virtual Led* GetLed() override { return &state_hook_; }
+
+    // Si se corta el WiFi, apagar la página web: si XiaoZhi entra al modo de configuración del
+    // WiFi, su portal necesita el puerto 80. Al volver a tener IP, el reloj la arranca de nuevo.
+    virtual void SetNetworkEventCallback(NetworkEventCallback callback) override {
+        WifiBoard::SetNetworkEventCallback([this, callback](NetworkEvent event, const std::string& data) {
+            if (event == NetworkEvent::Disconnected || event == NetworkEvent::WifiConfigModeEnter) {
+                network_ready_ = false;
+                if (web_ != nullptr) {
+                    web_->Stop();
+                }
+            }
+            if (callback) {
+                callback(event, data);
+            }
+        });
+    }
 
     virtual AudioCodec* GetAudioCodec() override {
         static NoAudioCodecSimplex audio_codec(AUDIO_INPUT_SAMPLE_RATE, AUDIO_OUTPUT_SAMPLE_RATE,

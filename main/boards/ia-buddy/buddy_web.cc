@@ -87,7 +87,7 @@ bool BuddyWeb::Start() {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = 80;
     config.ctrl_port = 32769;  // distinto del portal de configuración del WiFi
-    config.stack_size = 8192;
+    config.stack_size = 10240;  // cambiar la ciudad hace una consulta HTTPS desde acá
     config.max_uri_handlers = 8;
     config.lru_purge_enable = true;
     config.uri_match_fn = httpd_uri_match_wildcard;
@@ -104,6 +104,14 @@ bool BuddyWeb::Start() {
     httpd_register_uri_handler(server_, &post);
     ESP_LOGI(TAG, "Página web lista en el puerto 80");
     return true;
+}
+
+void BuddyWeb::Stop() {
+    if (server_ != nullptr) {
+        httpd_stop(server_);
+        server_ = nullptr;
+        ESP_LOGI(TAG, "Página web detenida");
+    }
 }
 
 esp_err_t BuddyWeb::HandleIndex(httpd_req_t* req) {
