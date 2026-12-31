@@ -424,6 +424,16 @@ void BuddyDisplay::ShowCustomGif(const void* dsc_ptr) {
 }
 
 bool BuddyDisplay::SetEmotion(const char* emotion) {
+    bool shown = SetEmotionInternal(emotion);
+    // Con otra pantalla encima, la animación de la carita no hace falta
+    if (page_ != kPageFace) {
+        DisplayLockGuard lock(this);
+        if (gif_controller_) gif_controller_->Pause();
+    }
+    return shown;
+}
+
+bool BuddyDisplay::SetEmotionInternal(const char* emotion) {
     if (emotion != nullptr && emotion != last_emotion_.c_str()) {
         last_emotion_ = emotion;
     }
@@ -454,7 +464,7 @@ void BuddyDisplay::OnDeviceState(DeviceState state) {
         return;
     }
     device_state_ = state;
-    if (state != kDeviceStateIdle && page_ != kPageFace) {
+    if (state != kDeviceStateIdle && page_ != kPageFace && !hold_page_) {
         ShowPage(kPageFace);
     }
     if (state == kDeviceStateListening || state == kDeviceStateSpeaking ||

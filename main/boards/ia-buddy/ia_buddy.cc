@@ -23,6 +23,7 @@
 
 #include <atomic>
 #include <cstdio>
+#include <cstring>
 #include <string>
 
 #include "buddy_alarms.h"
@@ -207,6 +208,7 @@ private:
             display_->ShowNotification("Micrófono silenciado");
             return;
         }
+        display_->SetHoldPage(false);
         display_->ShowPage(kPageFace);
         app.ToggleChatState();
     }
@@ -315,6 +317,9 @@ public:
     void OnStateChanged() {
         auto& app = Application::GetInstance();
         auto state = app.GetDeviceState();
+        if (state == kDeviceStateConnecting) {
+            display_->SetHoldPage(false);  // charla nueva: vuelve la carita
+        }
         display_->OnDeviceState(state);
         if (state != kDeviceStateIdle) {
             TouchInput();
@@ -373,34 +378,47 @@ private:
             }
             return;
         }
-        // Solo los pedidos de VER una pantalla cambian la pantalla. Valis contesta corto ("acá
-        // tenés el reloj"), se deja de escuchar y aparece la pantalla. Las preguntas ("¿qué hora
-        // es?", "¿cómo está el clima?") las contesta Valis sin cambiar de pantalla.
+        // Pedidos y preguntas sobre la hora, el clima o las alarmas: se pasa ya a esa pantalla y
+        // Valis contesta de fondo ("voz en off"). Al terminar de contestar se deja de escuchar.
+        auto word = [&t](const char* w) {
+            // la palabra sola: "hora" sí, "ahora" u "horario" no
+            size_t len = strlen(w);
+            for (size_t pos = t.find(w); pos != std::string::npos; pos = t.find(w, pos + 1)) {
+                bool start_ok = pos == 0 || !(isalpha((unsigned char)t[pos - 1]) || (unsigned char)t[pos - 1] >= 0x80);
+                size_t e = pos + len;
+                bool end_ok = e >= t.size() || !(isalpha((unsigned char)t[e]) || (unsigned char)t[e] >= 0x80);
+                if (start_ok && end_ok) return true;
+            }
+            return false;
+        };
         bool show = has("mostr") || has("pantalla") || has("pas\xc3\xa1 a") || has("pasa a") ||
-                    has("and\xc3\xa1 a") || has("anda a") || has("abr\xc3\xad") || has("pon\xc3\xa9 el") ||
-                    has("pone el") || has("pon\xc3\xa9 la") || has("pone la") || has("ver el") ||
-                    has("ver la") || has("ver las") || has("volv\xc3\xa9 a") || has("volve a");
-        if (!show) {
-            return;
-        }
+                    has("and\xc3\xa1 a") || has("anda a") || has("volv\xc3\xa9 a") || has("volve a");
         int page = -1;
-        if (has("reloj") || has("hora")) {
+        if (word("hora") || word("reloj") || word("fecha")) {
             page = kPageClock;
-        } else if (has("clima")) {
+        } else if (word("clima") || word("temperatura") || word("llueve") || word("llover") ||
+                   word("lluvia") || word("pron\xc3\xb3stico") || word("pronostico")) {
             page = kPageWeather;
-        } else if (has("alarma") || has("temporizador")) {
+        } else if (has("alarma") || has("temporizador") || word("avisame") || word("despertame")) {
             page = kPageAlarms;
-        } else if (has("carita") || has("cara")) {
+        } else if (show && (word("carita") || word("cara"))) {
             page = kPageFace;
         }
         if (page < 0) {
             return;
         }
-        ESP_LOGI(TAG, "Pedido de pantalla %d: \"%s\"", page, text.c_str());
+        ESP_LOGI(TAG, "Pantalla %d por lo que dijo: \"%s\"", page, text.c_str());
         if (requested_page_ != page) {
             page_spoke_ = Application::GetInstance().GetDeviceState() == kDeviceStateSpeaking;
             requested_page_ = page;
         }
+        Application::GetInstance().Schedule([this, page]() { ShowPageNow(static_cast<BuddyPage>(page)); });
+    }
+
+    // Cambia ya de pantalla, aunque la charla siga (Valis habla de fondo)
+    void ShowPageNow(BuddyPage page) {
+        display_->SetHoldPage(page != kPageFace);
+        ShowPageFromVoice(page);
     }
 
     // ---------- micrófono silenciado ----------
@@ -589,9 +607,9 @@ private:
                     });
 
         mcp.AddTool("self.screen.show",
-                    "Muestra una pantalla del Buddy: 'carita', 'reloj', 'clima' o 'alarmas'. Usala solo si "
-                    "piden VER una pantalla ('mostrame el reloj') y contestá solamente algo corto como "
-                    "'Acá tenés el reloj'. Si solo preguntan la hora o el clima, contestá sin usarla.",
+                    "Muestra al momento una pantalla del Buddy: 'carita', 'reloj', 'clima' o 'alarmas'. "
+                    "Mientras se ve, tu voz se escucha de fondo. Usala si piden ver una pantalla o "
+                    "preguntan la hora, el clima o por las alarmas, y contestá corto.",
                     PropertyList({Property("pantalla", kPropertyTypeString)}),
                     [this](const PropertyList& p) -> ToolResult {
                         std::string name = p["pantalla"].value<std::string>();
@@ -612,6 +630,8 @@ private:
                             page_spoke_ = st == kDeviceStateSpeaking;
                             requested_page_ = page;
                         }
+                        Application::GetInstance().Schedule(
+                            [this, page]() { ShowPageNow(static_cast<BuddyPage>(page)); });
                         return std::string("Se muestra al terminar de hablar");
                     });
 

@@ -34,6 +34,8 @@ public:
     void OnDeviceState(DeviceState state);
     void ShowPage(BuddyPage page);
     BuddyPage page() const { return page_; }
+    // true: la pantalla elegida queda aunque Valis esté hablando ("voz en off")
+    void SetHoldPage(bool hold) { hold_page_ = hold; }
     void UpdateClock(const struct tm& local);
     void UpdateWeather(const BuddyWeatherData& data);
     // next_when == 0: no hay alarmas. now: hora UTC actual.
@@ -48,6 +50,7 @@ public:
 
 private:
     BuddyPage page_ = kPageFace;
+    bool hold_page_ = false;
     DeviceState device_state_ = kDeviceStateUnknown;
     std::string last_emotion_ = "neutral";
     lv_color_t status_color_;
@@ -84,6 +87,7 @@ private:
     lv_obj_t* CreateImage(lv_obj_t* parent, const void* src);
     void ShowCustomGif(const void* dsc);
     void RefreshFace();
+    bool SetEmotionInternal(const char* emotion);
     void SetNetworkColor(lv_color_t color);
 };
 
