@@ -20,7 +20,12 @@
 #include <esp_lcd_panel_vendor.h>
 #include <esp_log.h>
 #include <esp_app_desc.h>
+#include <esp_flash.h>
 #include <esp_heap_caps.h>
+#include <esp_image_format.h>
+#include <esp_ota_ops.h>
+#include <esp_partition.h>
+#include <nvs.h>
 #include <esp_system.h>
 #include <esp_timer.h>
 
@@ -28,6 +33,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
 
 #include "buddy_alarms.h"
@@ -836,6 +842,137 @@ private:
         }
     }
 
+    // Espacio de la memoria flash (se calcula una vez: solo cambia al actualizar, y ahí se reinicia)
+    struct FlashInfo {
+        bool ready = false;
+        uint32_t flash_total = 0;
+        uint32_t app_part = 0, app_used = 0;
+        uint32_t assets_part = 0, assets_used = 0;
+    };
+    FlashInfo flash_info_;
+    std::mutex flash_info_mutex_;
+
+    FlashInfo GetFlashInfo() {
+        std::lock_guard<std::mutex> lock(flash_info_mutex_);
+        if (flash_info_.ready) {
+            return flash_info_;
+        }
+        FlashInfo f;
+        esp_flash_get_size(nullptr, &f.flash_total);
+        const esp_partition_t* app = esp_ota_get_running_partition();
+        if (app != nullptr) {
+            f.app_part = app->size;
+            esp_partition_pos_t pos = {.offset = app->address, .size = app->size};
+            esp_image_metadata_t meta = {};
+            if (esp_image_get_metadata(&pos, &meta) == ESP_OK) {
+                f.app_used = meta.image_len;
+            }
+        }
+        const esp_partition_t* assets =
+            esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "assets");
+        if (assets != nullptr) {
+            f.assets_part = assets->size;
+            uint32_t header[3] = {};
+            if (esp_partition_read(assets, 0, header, sizeof(header)) == ESP_OK &&
+                header[2] != 0xFFFFFFFF && header[2] < assets->size) {
+                f.assets_used = header[2] + 12;
+            }
+        }
+        f.ready = true;
+        flash_info_ = f;
+        return f;
+    }
+
+    cJSON* MemoryJson() {
+        cJSON* m = cJSON_CreateObject();
+        auto f = GetFlashInfo();
+        cJSON_AddNumberToObject(m, "flash_total", f.flash_total);
+        cJSON_AddNumberToObject(m, "firmware_usado", f.app_used);
+        cJSON_AddNumberToObject(m, "firmware_lugar", f.app_part);
+        cJSON_AddNumberToObject(m, "caritas_usado", f.assets_used);
+        cJSON_AddNumberToObject(m, "caritas_lugar", f.assets_part);
+        nvs_stats_t nvs = {};
+        if (nvs_get_stats(nullptr, &nvs) == ESP_OK) {
+            cJSON_AddNumberToObject(m, "ajustes_usado", nvs.used_entries);
+            cJSON_AddNumberToObject(m, "ajustes_lugar", nvs.total_entries);
+        }
+        cJSON_AddNumberToObject(m, "ram_libre", heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+        cJSON_AddNumberToObject(m, "ram_total", heap_caps_get_total_size(MALLOC_CAP_INTERNAL));
+        cJSON_AddNumberToObject(m, "psram_libre", heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+        cJSON_AddNumberToObject(m, "psram_total", heap_caps_get_total_size(MALLOC_CAP_SPIRAM));
+        return m;
+    }
+
+    // Botones del control remoto (página /control)
+    std::string Control(const std::string& action, cJSON* args) {
+        auto& app = Application::GetInstance();
+        if (updating_) {
+            return "Hay una actualización en curso";
+        }
+        if (action == "escuchar") {
+            if (muted_) return "El micrófono está silenciado";
+            app.Schedule([this, &app]() {
+                if (ringing_) {
+                    StopRinging();
+                    return;
+                }
+                if (night_) ExitNight();
+                display_->SetHoldPage(false);
+                display_->ShowPage(kPageFace);
+                TouchInput();
+                app.ToggleChatState();
+            });
+            return "Hablale a Valis";
+        }
+        if (action == "noche") {
+            app.Schedule([this, &app]() {
+                if (!night_ && !ringing_) {
+                    auto st = app.GetDeviceState();
+                    if (st == kDeviceStateIdle) {
+                        EnterNight();
+                    } else {
+                        night_spoke_ = true;
+                        night_pending_ = true;
+                        if (st == kDeviceStateSpeaking) app.AbortSpeaking(kAbortReasonNone);
+                        EndConversation();
+                    }
+                }
+            });
+            return "Modo noche";
+        }
+        if (action == "despertar") {
+            app.Schedule([this]() {
+                if (night_) ExitNight();
+            });
+            return "Despierto";
+        }
+        if (action == "apagar_alarma") {
+            app.Schedule([this]() {
+                if (ringing_) StopRinging();
+            });
+            return "Alarma apagada";
+        }
+        if (action == "pantalla") {
+            cJSON* name = cJSON_GetObjectItem(args, "pantalla");
+            int page = -1;
+            if (cJSON_IsString(name)) {
+                std::string n = name->valuestring;
+                if (n == "carita") page = kPageFace;
+                if (n == "reloj") page = kPageClock;
+                if (n == "clima") page = kPageWeather;
+                if (n == "alarmas") page = kPageAlarms;
+            }
+            if (page < 0) return "Pantalla desconocida";
+            app.Schedule([this, &app, page]() {
+                if (app.GetDeviceState() == kDeviceStateIdle && !night_ && !ringing_) {
+                    ShowPageFromVoice(static_cast<BuddyPage>(page));
+                }
+            });
+            return "Listo";
+        }
+        return "No conozco ese botón";
+    }
+
     std::string StatusJson() {
         cJSON* root = cJSON_CreateObject();
         cJSON_AddStringToObject(root, "ciudad", weather_.GetCity().c_str());
@@ -846,6 +983,16 @@ private:
         cJSON_AddNumberToObject(root, "volumen", GetAudioCodec()->output_volume());
         cJSON_AddBoolToObject(root, "silenciado", muted_);
         cJSON_AddBoolToObject(root, "noche", night_);
+        cJSON_AddBoolToObject(root, "sonando", ringing_);
+        {
+            auto st = Application::GetInstance().GetDeviceState();
+            const char* text = "en espera";
+            if (st == kDeviceStateListening) text = "escuchando";
+            else if (st == kDeviceStateSpeaking) text = "hablando";
+            else if (st == kDeviceStateConnecting) text = "conectando";
+            else if (st == kDeviceStateStarting || st == kDeviceStateActivating) text = "arrancando";
+            cJSON_AddStringToObject(root, "estado_valis", text);
+        }
         cJSON_AddItemToObject(root, "alarmas", cJSON_Parse(AlarmsJson().c_str()));
 
         cJSON* o = cJSON_CreateObject();
@@ -868,6 +1015,7 @@ private:
         cJSON_AddNumberToObject(e, "wifi", WifiManager::GetInstance().GetRssi());
         cJSON_AddNumberToObject(e, "encendido_seg", (double)(esp_timer_get_time() / 1000000));
         cJSON_AddNumberToObject(e, "memoria_kb", (double)(esp_get_free_heap_size() / 1024));
+        cJSON_AddItemToObject(e, "memoria", MemoryJson());
         cJSON_AddItemToObject(root, "estado", e);
 
         char* text = cJSON_PrintUnformatted(root);
@@ -907,6 +1055,7 @@ private:
         };
         api.delete_alarm = [this](int id) { return alarms_.Remove(id); };
         api.set_options = [this](cJSON* options) { SetOptions(options); };
+        api.control = [this](const std::string& action, cJSON* args) { return Control(action, args); };
         api.update_begin = [this, &app](const char* text) {
             // Que nada lea las caritas ni la palabra mientras se reescriben
             updating_ = true;

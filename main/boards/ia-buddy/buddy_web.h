@@ -19,6 +19,7 @@ struct BuddyWebApi {
     std::function<bool(int hour, int minute, int days)> add_alarm;
     std::function<bool(int id)> delete_alarm;
     std::function<void(cJSON* options)> set_options;  // cualquier subconjunto de opciones
+    std::function<std::string(const std::string& action, cJSON* args)> control;  // botones de /control
     // Actualización desde la página: antes de escribir, durante y al terminar
     std::function<void(const char* text)> update_begin;
     std::function<void(const char* text)> update_progress;
@@ -38,6 +39,7 @@ private:
     bool updating_ = false;
 
     static esp_err_t HandleIndex(httpd_req_t* req);
+    static esp_err_t HandleControl(httpd_req_t* req);
     static esp_err_t HandleStatus(httpd_req_t* req);
     static esp_err_t HandlePost(httpd_req_t* req);
     esp_err_t HandleFirmware(httpd_req_t* req);

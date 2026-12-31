@@ -19,7 +19,7 @@ namespace {
 const char kPage[] = R"HTML(<!DOCTYPE html>
 <html lang="es"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Valis</title>
+<title>Valis</title><link rel="manifest" href="/manifest.json"><meta name="theme-color" content="#14202b">
 <style>
 body{font-family:system-ui,sans-serif;background:#14202b;color:#f3e2bd;margin:0;padding:16px;max-width:520px;margin:auto}
 h1{font-size:1.6em;margin:.2em 0}h2{font-size:1.1em;margin:0 0 .6em;color:#ffb43c}
@@ -35,9 +35,12 @@ button{background:#c2466a;color:#fff;cursor:pointer;margin-top:8px}
 .dias label{display:inline-block;margin:2px 4px 2px 0}
 .nota{font-size:.85em;color:#9c927c}#msg{min-height:1.3em;color:#8ce0a0;position:sticky;top:0;background:#14202b;padding:4px 0}
 progress{width:100%;height:14px}
+.barra{background:#2e4252;border-radius:6px;height:10px;overflow:hidden;margin:2px 0 8px}.barra div{background:#ffb43c;height:100%}
 </style></head><body>
 <h1>Valis</h1><div id="msg"></div>
-<section><h2>Estado</h2><div id="estado" class="nota">...</div></section>
+<section><h2>Estado</h2><div id="estado" class="nota">...</div>
+<div class="nota" style="margin-top:6px"><a href="/control" style="color:#ffb43c">Control remoto para el celular</a></div></section>
+<section><h2>Memoria</h2><div id="memoria"></div></section>
 <section><h2>Clima</h2>
 <div class="nota">Ciudad actual: <b id="ciudad">...</b></div>
 <div class="fila"><input type="text" id="nueva" placeholder="Ej.: Rosario, Mar del Plata"><button onclick="ciudad()">Cambiar ciudad</button></div>
@@ -97,6 +100,12 @@ $('ciudad').textContent=j.ciudad;
 set('brillo',j.brillo);$('brv').textContent=j.brillo;set('volumen',j.volumen);$('vov').textContent=j.volumen;set('silenciado',j.silenciado);
 const o=j.opciones;for(const k in o)if($(k))set(k,o[k]);$('nbv').textContent=o.noche_brillo;
 const e=j.estado;$('estado').innerHTML=(j.noche?'<b>En modo noche</b> (usa el brillo de noche)<br>':'')+'Versión '+e.version+' ('+e.compilado+')<br>WiFi: '+e.ip+(e.wifi?' · señal '+e.wifi+' dBm':'')+'<br>Prendido hace '+tiempo(e.encendido_seg)+' · memoria libre '+e.memoria_kb+' KB';
+const m=e.memoria;if(m){const mb=b=>(b/1048576).toFixed(1)+' MB',kb=b=>Math.round(b/1024)+' KB';
+const fila=(t,u,tot,f)=>'<div class="nota">'+t+': '+f(u)+' de '+f(tot)+' ('+Math.round(u*100/Math.max(tot,1))+'%)</div><div class="barra"><div style="width:'+Math.min(100,u*100/Math.max(tot,1))+'%"></div></div>';
+$('memoria').innerHTML='<div class="nota">Memoria flash total: '+mb(m.flash_total)+'</div>'+
+fila('Firmware',m.firmware_usado,m.firmware_lugar,mb)+fila('Caritas y palabra',m.caritas_usado,m.caritas_lugar,mb)+
+(m.ajustes_lugar?fila('Ajustes guardados (entradas)',m.ajustes_usado,m.ajustes_lugar,x=>x):'')+
+fila('RAM interna en uso',m.ram_total-m.ram_libre,m.ram_total,kb)+fila('PSRAM en uso',m.psram_total-m.psram_libre,m.psram_total,mb)}
 const l=$('lista');l.innerHTML=j.alarmas.length?'':'<div class="nota">No hay alarmas activas.</div>';
 for(const a of j.alarmas){const d=document.createElement('div');d.className='alarma';
 d.innerHTML='<span>'+(a.temporizador?'Temporizador':'Alarma')+' de las <b>'+a.hora+'</b>'+(a.repite?' · '+a.repite:'')+(a.falta_seg>=0?' (faltan '+tiempo(a.falta_seg)+')':'')+'</span>';
@@ -111,6 +120,66 @@ if(j.ok){msg('Listo. El Buddy se reinicia; esta página se recarga sola en 20 se
 x.onerror=()=>{msg('Se cortó la conexión');ocupado=false;p.style.display='none'};x.send(f)}
 cargar();setInterval(cargar,5000);
 </script></body></html>)HTML";
+
+const char kControl[] = R"HTML(<!DOCTYPE html>
+<html lang="es"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Valis"><meta name="theme-color" content="#14202b">
+<link rel="manifest" href="/manifest.json">
+<title>Valis</title>
+<style>
+body{font-family:system-ui,sans-serif;background:#14202b;color:#f3e2bd;margin:0;padding:14px;max-width:480px;margin:auto;-webkit-user-select:none;user-select:none}
+h1{font-size:1.4em;margin:.1em 0 .2em}#est{color:#9c927c;font-size:.95em;min-height:1.3em}#msg{color:#8ce0a0;min-height:1.3em;font-size:.95em}
+.g{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:10px 0}.g3{grid-template-columns:1fr 1fr 1fr}.g4{grid-template-columns:1fr 1fr 1fr 1fr}
+button{font-size:1.05em;border:0;border-radius:14px;padding:16px 8px;background:#1d2d3a;color:#f3e2bd;cursor:pointer}
+button:active{transform:scale(.97);background:#2e4252}
+.big{grid-column:1/-1;background:#c2466a;color:#fff;font-size:1.25em;padding:22px}
+.on{background:#3e6e78}.alerta{grid-column:1/-1;background:#ffb43c;color:#14202b;font-weight:bold;font-size:1.25em;padding:22px}
+h2{font-size:.95em;color:#ffb43c;margin:14px 0 0;font-weight:600}
+.fila{display:flex;gap:10px;margin:10px 0}.fila input{flex:1;font-size:1.1em;border:0;border-radius:12px;padding:12px;background:#f3e2bd;color:#14202b}
+a{color:#9c927c;font-size:.9em}
+</style></head><body>
+<h1>Valis</h1><div id="est">...</div><div id="msg"></div>
+<div class="g">
+<button class="alerta" id="b_apagar" style="display:none" onclick="ctl('apagar_alarma')">Apagar la alarma</button>
+<button class="big" onclick="ctl('escuchar')">Hablarle a Valis</button>
+<button id="b_mic" onclick="mic()">Micrófono</button>
+<button id="b_noche" onclick="noche()">Modo noche</button>
+</div>
+<h2>Temporizador</h2>
+<div class="g g4"><button onclick="temp(5)">5 min</button><button onclick="temp(10)">10 min</button><button onclick="temp(15)">15 min</button><button onclick="temp(30)">30 min</button></div>
+<h2>Alarma</h2>
+<div class="fila"><input type="time" id="hhmm" value="07:30"><button onclick="alarma()" style="padding:12px 18px">Poner</button></div>
+<h2>Pantalla</h2>
+<div class="g g4"><button onclick="pant('carita')">Carita</button><button onclick="pant('reloj')">Reloj</button><button onclick="pant('clima')">Clima</button><button onclick="pant('alarmas')">Alarmas</button></div>
+<h2>Volumen <span id="vol"></span></h2>
+<div class="g g3"><button onclick="vol(-10)">− Bajar</button><button onclick="vol(0,45)">Normal</button><button onclick="vol(10)">+ Subir</button></div>
+<p style="text-align:center"><a href="/">Configuración completa</a></p>
+<script>
+let E={};function $(i){return document.getElementById(i)}
+function msg(t){$('msg').textContent=t;setTimeout(()=>{if($('msg').textContent==t)$('msg').textContent=''},3000)}
+async function post(u,d){try{const r=await fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(d)});const j=await r.json();msg(j.mensaje||'');setTimeout(cargar,400)}catch(e){msg('No responde el Buddy')}}
+function ctl(a,x){post('/api/control',Object.assign({accion:a},x||{}))}
+function pant(p){ctl('pantalla',{pantalla:p})}
+function temp(m){post('/api/temporizador',{minutos:m})}
+function alarma(){const p=$('hhmm').value.split(':');post('/api/alarma',{hora:+p[0],minuto:+p[1],dias:0})}
+function mic(){post('/api/microfono',{silenciado:!E.silenciado})}
+function noche(){ctl(E.noche?'despertar':'noche')}
+function vol(d,abs){let v=abs!==undefined?abs:Math.max(0,Math.min(100,(E.volumen||0)+d));post('/api/volumen',{volumen:v})}
+async function cargar(){try{E=await (await fetch('/api/estado')).json()}catch(e){$('est').textContent='Sin conexión con el Buddy';return}
+let t='Valis '+E.estado_valis;if(E.noche)t='Valis está durmiendo';
+const a=E.alarmas.filter(x=>x.falta_seg>=0).sort((x,y)=>x.falta_seg-y.falta_seg)[0];
+if(a){const s=a.falta_seg,h=Math.floor(s/3600),m=Math.floor(s%3600/60);t+=' · próxima alarma '+a.hora+' (en '+(h?h+' h ':'')+m+' min)'}
+$('est').textContent=t;
+$('b_mic').textContent=E.silenciado?'Micrófono: silenciado':'Micrófono: activo';$('b_mic').className=E.silenciado?'on':'';
+$('b_noche').textContent=E.noche?'Despertar':'Modo noche';$('b_noche').className=E.noche?'on':'';
+$('b_apagar').style.display=E.sonando?'block':'none';$('vol').textContent=E.volumen+'%'}
+cargar();setInterval(cargar,3000);document.addEventListener('visibilitychange',()=>{if(!document.hidden)cargar()});
+</script></body></html>)HTML";
+
+const char kManifest[] = R"JSON({"name":"Valis","short_name":"Valis","start_url":"/control","display":"standalone","background_color":"#14202b","theme_color":"#14202b",
+"icons":[{"src":"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 96 96'%3E%3Crect width='96' height='96' rx='20' fill='%2314202b'/%3E%3Cellipse cx='48' cy='54' rx='24' ry='26' fill='%23bfe8dc'/%3E%3Crect x='26' y='20' width='44' height='10' rx='4' fill='%23c2466a'/%3E%3Crect x='34' y='10' width='28' height='14' rx='6' fill='%23c2466a'/%3E%3Ccircle cx='40' cy='50' r='5' fill='%2314202b'/%3E%3Ccircle cx='56' cy='50' r='5' fill='%2314202b'/%3E%3Cpath d='M40 64 l4 -4 l4 4 l4 -4 l4 4' stroke='%23ffb43c' stroke-width='3' fill='none'/%3E%3C/svg%3E","sizes":"any","type":"image/svg+xml"}]})JSON";
 
 BuddyWeb* Self(httpd_req_t* req) { return static_cast<BuddyWeb*>(req->user_ctx); }
 
@@ -168,6 +237,16 @@ bool BuddyWeb::Start() {
     httpd_register_uri_handler(server_, &index);
     httpd_register_uri_handler(server_, &status);
     httpd_register_uri_handler(server_, &post);
+    httpd_uri_t control = {.uri = "/control", .method = HTTP_GET, .handler = HandleControl, .user_ctx = this};
+    httpd_register_uri_handler(server_, &control);
+    httpd_uri_t manifest = {.uri = "/manifest.json",
+                            .method = HTTP_GET,
+                            .handler = [](httpd_req_t* req) -> esp_err_t {
+                                httpd_resp_set_type(req, "application/manifest+json");
+                                return httpd_resp_send(req, kManifest, sizeof(kManifest) - 1);
+                            },
+                            .user_ctx = this};
+    httpd_register_uri_handler(server_, &manifest);
     ESP_LOGI(TAG, "Página web lista en el puerto 80");
     return true;
 }
@@ -183,6 +262,11 @@ void BuddyWeb::Stop() {
 esp_err_t BuddyWeb::HandleIndex(httpd_req_t* req) {
     httpd_resp_set_type(req, "text/html; charset=utf-8");
     return httpd_resp_send(req, kPage, sizeof(kPage) - 1);
+}
+
+esp_err_t BuddyWeb::HandleControl(httpd_req_t* req) {
+    httpd_resp_set_type(req, "text/html; charset=utf-8");
+    return httpd_resp_send(req, kControl, sizeof(kControl) - 1);
 }
 
 esp_err_t BuddyWeb::HandleStatus(httpd_req_t* req) {
@@ -403,6 +487,13 @@ esp_err_t BuddyWeb::HandlePost(httpd_req_t* req) {
             return SendJson(req, false, "No encontré esa alarma");
         }
         return SendJson(req, true, "Alarma borrada");
+    }
+    if (strcmp(uri, "/api/control") == 0) {
+        cJSON* action = cJSON_GetObjectItem(root.get(), "accion");
+        if (!cJSON_IsString(action)) {
+            return SendJson(req, false, "Falta la acción");
+        }
+        return SendJson(req, true, self->api_.control(action->valuestring, root.get()));
     }
     if (strcmp(uri, "/api/opciones") == 0) {
         self->api_.set_options(root.get());
