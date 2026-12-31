@@ -70,6 +70,9 @@ private:
     std::atomic<bool> chime_pending_{false};
     std::atomic<int> requested_page_{-1};  // pantalla pedida por voz, se muestra al terminar la charla
     std::atomic<bool> page_spoke_{false};  // Valis ya contestó el pedido de pantalla
+    // "Mostrame el reloj": se va directo a la pantalla y se corta la respuesta de Valis
+    std::atomic<int> silent_page_{-1};
+    std::atomic<int64_t> silent_since_us_{0};
 
     std::atomic<bool> night_{false};
     std::atomic<bool> night_pending_{false};
@@ -315,9 +318,24 @@ public:
     void OnStateChanged() {
         auto& app = Application::GetInstance();
         auto state = app.GetDeviceState();
+        if (state == kDeviceStateConnecting) {
+            silent_page_ = -1;  // empezó otra charla
+        }
         display_->OnDeviceState(state);
         if (state != kDeviceStateIdle) {
             TouchInput();
+        }
+        if (SilentActive()) {
+            // Pedido de "mostrame...": el servidor igual responde; se corta y se muestra la pantalla
+            if (state == kDeviceStateSpeaking) {
+                app.Schedule([&app]() {
+                    if (app.GetDeviceState() == kDeviceStateSpeaking) app.AbortSpeaking(kAbortReasonNone);
+                });
+            } else if (state == kDeviceStateListening) {
+                app.Schedule([&app]() { app.StopListening(); });
+            } else if (state == kDeviceStateIdle) {
+                ShowPageFromVoice(static_cast<BuddyPage>(silent_page_.load()));
+            }
         }
         if (state == kDeviceStateSpeaking) {
             if (ringing_) ringing_spoke_ = true;
@@ -371,16 +389,46 @@ private:
             night_pending_ = true;
             return;
         }
-        if (has("reloj") || has("qu\xc3\xa9 hora") || has("que hora")) {
-            page_spoke_ = false;
-            requested_page_ = kPageClock;
-        } else if (has("clima")) {
-            page_spoke_ = false;
-            requested_page_ = kPageWeather;
-        } else if (has("alarma") || has("temporizador") || has("avisame") || has("despertame")) {
-            page_spoke_ = false;
-            requested_page_ = kPageAlarms;
+        // Solo los pedidos de VER una pantalla van directo, sin respuesta. Las preguntas ("¿qué hora
+        // es?", "¿cómo está el clima?") las contesta Valis.
+        bool show = has("mostr") || has("pantalla") || has("pas\xc3\xa1 a") || has("pasa a") ||
+                    has("and\xc3\xa1 a") || has("anda a") || has("abr\xc3\xad") || has("pon\xc3\xa9 el") ||
+                    has("pone el") || has("pon\xc3\xa9 la") || has("pone la") || has("ver el") ||
+                    has("ver la") || has("ver las");
+        if (!show) {
+            return;
         }
+        int page = -1;
+        if (has("reloj") || has("hora")) {
+            page = kPageClock;
+        } else if (has("clima")) {
+            page = kPageWeather;
+        } else if (has("alarma") || has("temporizador")) {
+            page = kPageAlarms;
+        } else if (has("carita") || has("cara")) {
+            page = kPageFace;
+        }
+        if (page < 0) {
+            return;
+        }
+        ESP_LOGI(TAG, "Pedido de pantalla %d: \"%s\"", page, text.c_str());
+        silent_since_us_ = esp_timer_get_time();
+        silent_page_ = page;
+        requested_page_ = -1;
+        // Cortar la charla ya: el estado de reposo muestra la pantalla (ver OnStateChanged)
+        auto& app = Application::GetInstance();
+        app.Schedule([&app]() {
+            auto st = app.GetDeviceState();
+            if (st == kDeviceStateListening) {
+                app.StopListening();
+            } else if (st == kDeviceStateSpeaking) {
+                app.AbortSpeaking(kAbortReasonNone);
+            }
+        });
+    }
+
+    bool SilentActive() {
+        return silent_page_ >= 0 && esp_timer_get_time() - silent_since_us_ < 8LL * 1000 * 1000;
     }
 
     // ---------- micrófono silenciado ----------
@@ -569,8 +617,9 @@ private:
                     });
 
         mcp.AddTool("self.screen.show",
-                    "Muestra una pantalla del Buddy cuando termina la charla: 'carita', 'reloj', 'clima' o "
-                    "'alarmas'. Usala si te piden ver la hora, el clima o las alarmas en la pantalla.",
+                    "Muestra una pantalla del Buddy: 'carita', 'reloj', 'clima' o 'alarmas'. Usala solo si "
+                    "piden VER una pantalla ('mostrame el reloj'), y en ese caso no digas nada. Si solo "
+                    "preguntan la hora o el clima, contestá sin usarla.",
                     PropertyList({Property("pantalla", kPropertyTypeString)}),
                     [this](const PropertyList& p) -> ToolResult {
                         std::string name = p["pantalla"].value<std::string>();
@@ -580,8 +629,17 @@ private:
                         if (name == "clima") page = kPageWeather;
                         if (name == "alarmas") page = kPageAlarms;
                         if (page < 0) return std::unexpected("Pantallas: carita, reloj, clima o alarmas");
+                        if (SilentActive()) {
+                            return std::string("Listo");
+                        }
+                        auto st = Application::GetInstance().GetDeviceState();
+                        if (st == kDeviceStateIdle) {
+                            Application::GetInstance().Schedule(
+                                [this, page]() { ShowPageFromVoice(static_cast<BuddyPage>(page)); });
+                            return std::string("Listo");
+                        }
                         // Si Valis ya está hablando cuando pide la pantalla, esa respuesta cuenta
-                        page_spoke_ = Application::GetInstance().GetDeviceState() == kDeviceStateSpeaking;
+                        page_spoke_ = st == kDeviceStateSpeaking;
                         requested_page_ = page;
                         return std::string("Se muestra al terminar de hablar");
                     });
