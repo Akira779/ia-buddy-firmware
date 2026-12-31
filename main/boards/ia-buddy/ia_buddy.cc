@@ -88,6 +88,7 @@ private:
     int64_t last_input_us_ = 0;
     int64_t last_knob_us_ = 0;
     int64_t ringing_since_us_ = 0;
+    std::atomic<int64_t> last_chime_us_{0};
     int last_clock_minute_ = -1;
     std::atomic<bool> network_ready_{false};
     std::atomic<bool> updating_{false};  // se está cargando un firmware o caritas desde la web
@@ -394,10 +395,6 @@ public:
         if (state == kDeviceStateIdle) {
             close_on_listen_ = false;
         }
-        if (state == kDeviceStateIdle && ringing_ && ring_invoke_pending_) {
-            ring_invoke_pending_ = false;
-            app.Schedule([this]() { InvokeAlarmVoice(); });
-        }
         if (state == kDeviceStateIdle && !night_pending_) {
             int page = requested_page_.exchange(-1);
             if (page >= 0 && page < kPageCount) {
@@ -570,34 +567,18 @@ private:
             GetBacklight()->RestoreBrightness();
         }
         auto& app = Application::GetInstance();
-        // Que Valis lo diga con su voz (le pasamos el pedido como si se lo dijeran). Si no hay
-        // conexión o el micrófono está silenciado, suenan solo las campanitas. Si hay una charla
-        // en curso, primero se corta y el aviso sale al quedar en reposo.
+        // Si hay una charla en curso, se corta para que se oigan las campanitas.
+        // (El aviso hablado de Valis se sacó: el servidor no contesta a un pedido sin voz.)
         ring_invoke_pending_ = false;
-        if (!muted_) {
-            auto st = app.GetDeviceState();
-            if (st == kDeviceStateIdle) {
-                InvokeAlarmVoice();
-            } else {
-                ring_invoke_pending_ = true;
-                if (st == kDeviceStateSpeaking) {
-                    app.AbortSpeaking(kAbortReasonNone);
-                } else {
-                    EndConversation();
-                }
-            }
+        last_chime_us_ = 0;
+        auto st = app.GetDeviceState();
+        if (st == kDeviceStateSpeaking) {
+            close_on_listen_ = true;
+            app.AbortSpeaking(kAbortReasonNone);
+        } else if (st == kDeviceStateListening) {
+            EndConversation();
         }
-        esp_timer_start_periodic(chime_timer_, 700 * 1000);
-    }
-
-    void InvokeAlarmVoice() {
-        auto& app = Application::GetInstance();
-        if (!ringing_ || muted_ || app.GetDeviceState() != kDeviceStateIdle) {
-            return;
-        }
-        ringing_since_us_ = esp_timer_get_time();
-        app.WakeWordInvoke(
-            "Sonó una alarma. Decí solamente esta frase, sin agregar nada: Nico, se terminó el tiempo.");
+        esp_timer_start_periodic(chime_timer_, 500 * 1000);
     }
 
     void OnChimeTimer() {
@@ -605,21 +586,27 @@ private:
             return;
         }
         auto& app = Application::GetInstance();
+        int64_t now = esp_timer_get_time();
+        // Si nadie la apaga, deja de sonar a los 10 minutos
+        if (now - ringing_since_us_ > 10LL * 60 * 1000 * 1000) {
+            app.Schedule([this]() { StopRinging(); });
+            return;
+        }
         auto state = app.GetDeviceState();
-        bool waited_long = esp_timer_get_time() - ringing_since_us_ > 8LL * 1000 * 1000;
-        // Si después de 8 s sigue escuchando (Valis no contestó), cortar para no grabar las campanitas
-        if (waited_long && state == kDeviceStateListening) {
+        if (state == kDeviceStateListening) {
             app.Schedule([this]() { EndConversation(); });
             return;
         }
-        // Esperar a que Valis termine de hablar y a que no esté sonando nada
-        if ((state == kDeviceStateIdle || (waited_long && state != kDeviceStateSpeaking &&
-                                           state != kDeviceStateListening)) &&
-            !chime_pending_ && app.GetAudioService().IsPlaybackIdle()) {
-            // El sonido se manda desde la tarea principal de XiaoZhi, como todos sus sonidos
+        if (state == kDeviceStateSpeaking || state == kDeviceStateConnecting) {
+            return;
+        }
+        // Una campanita cada 3 s (dura casi 2 s), hasta que aprieten la perilla
+        if (!chime_pending_ && now - last_chime_us_ >= 3LL * 1000 * 1000) {
             chime_pending_ = true;
+            last_chime_us_ = now;
+            // El sonido se manda desde la tarea principal de XiaoZhi, como todos sus sonidos
             app.Schedule([this, &app]() {
-                if (ringing_ && app.GetAudioService().IsPlaybackIdle()) {
+                if (ringing_) {
                     app.PlaySound(std::string_view(reinterpret_cast<const char*>(buddy_campanitas_ogg),
                                                    buddy_campanitas_ogg_len));
                 }
@@ -858,6 +845,7 @@ private:
         }
         cJSON_AddNumberToObject(root, "volumen", GetAudioCodec()->output_volume());
         cJSON_AddBoolToObject(root, "silenciado", muted_);
+        cJSON_AddBoolToObject(root, "noche", night_);
         cJSON_AddItemToObject(root, "alarmas", cJSON_Parse(AlarmsJson().c_str()));
 
         cJSON* o = cJSON_CreateObject();

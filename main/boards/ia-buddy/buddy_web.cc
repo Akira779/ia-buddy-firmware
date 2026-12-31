@@ -43,7 +43,7 @@ progress{width:100%;height:14px}
 <div class="fila"><input type="text" id="nueva" placeholder="Ej.: Rosario, Mar del Plata"><button onclick="ciudad()">Cambiar ciudad</button></div>
 </section>
 <section><h2>Pantalla</h2>
-<div class="fila">Brillo <input type="range" id="brillo" min="5" max="100" onchange="brillo()"> <span id="brv"></span>%</div>
+<div class="fila">Brillo normal <input type="range" id="brillo" min="5" max="100" onchange="brillo()"> <span id="brv"></span>%</div>
 <div class="fila">Volver a la carita después de <input type="number" id="carita_seg" min="0" max="600" onchange="opc({carita_seg:+this.value})"> s</div>
 <div class="nota">Con 0 no vuelve sola.</div>
 </section>
@@ -96,7 +96,7 @@ async function cargar(){if(ocupado)return;let j;try{j=await (await fetch('/api/e
 $('ciudad').textContent=j.ciudad;
 set('brillo',j.brillo);$('brv').textContent=j.brillo;set('volumen',j.volumen);$('vov').textContent=j.volumen;set('silenciado',j.silenciado);
 const o=j.opciones;for(const k in o)if($(k))set(k,o[k]);$('nbv').textContent=o.noche_brillo;
-const e=j.estado;$('estado').innerHTML='Versión '+e.version+' ('+e.compilado+')<br>WiFi: '+e.ip+(e.wifi?' · señal '+e.wifi+' dBm':'')+'<br>Prendido hace '+tiempo(e.encendido_seg)+' · memoria libre '+e.memoria_kb+' KB';
+const e=j.estado;$('estado').innerHTML=(j.noche?'<b>En modo noche</b> (usa el brillo de noche)<br>':'')+'Versión '+e.version+' ('+e.compilado+')<br>WiFi: '+e.ip+(e.wifi?' · señal '+e.wifi+' dBm':'')+'<br>Prendido hace '+tiempo(e.encendido_seg)+' · memoria libre '+e.memoria_kb+' KB';
 const l=$('lista');l.innerHTML=j.alarmas.length?'':'<div class="nota">No hay alarmas activas.</div>';
 for(const a of j.alarmas){const d=document.createElement('div');d.className='alarma';
 d.innerHTML='<span>'+(a.temporizador?'Temporizador':'Alarma')+' de las <b>'+a.hora+'</b>'+(a.repite?' · '+a.repite:'')+(a.falta_seg>=0?' (faltan '+tiempo(a.falta_seg)+')':'')+'</span>';
