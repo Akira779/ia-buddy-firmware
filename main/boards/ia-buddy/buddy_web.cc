@@ -39,7 +39,7 @@ progress{width:100%;height:14px}
 </style></head><body>
 <h1>Valis</h1><div id="msg"></div>
 <section><h2>Estado</h2><div id="estado" class="nota">...</div>
-<div class="nota" style="margin-top:6px"><a href="/control" style="color:#ffb43c">Control remoto para el celular</a></div></section>
+<div class="nota" style="margin-top:6px"><a href="/control" style="color:#ffb43c">Control remoto para el celular</a> · <a href="https://xiaozhi.me" target="_blank" style="color:#ffb43c">Personalidad y voz (xiaozhi.me)</a></div></section>
 <section><h2>Memoria</h2><div id="memoria"></div></section>
 <section><h2>Clima</h2>
 <div class="nota">Ciudad actual: <b id="ciudad">...</b></div>
